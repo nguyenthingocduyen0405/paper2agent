@@ -619,10 +619,14 @@ async def create_job(
         file_paper_id = records.register_paper(fp, None if is_pdf else title, paper_filename,
                                                "pdf" if is_pdf else "md", user["id"])
         known = records.get_paper(file_paper_id)
-        # 이 파일이 내용이 같은 먼저 올라온 논문에 묶여 있으면(records.find_same_content) 그 논문으로 본다
+        # 이 파일이 내용이 같은 먼저 올라온 논문에 묶여 있으면(records.find_same_content) 그 논문으로 본다.
+        # 제목도 그 논문 것을 먼저 쓴다(이 파일 행의 제목은 PDF 첫 제목줄 같은 덜 좋은 값일 수 있다)
         paper_id = records.canonical_id(file_paper_id)
-        if known is not None and known.title:
-            title = known.title
+        first = records.get_paper(paper_id) if paper_id != file_paper_id else None
+        for row in (first, known):
+            if row is not None and row.title:
+                title = row.title
+                break
         source_label = f"arXiv ({_parse_arxiv_id(arxiv_url)})" if arxiv_url else ("직접 올린 논문" + (" (PDF)" if is_pdf else ""))
         job.update(paper_dir=paper_dir.as_posix(), title=title, paper_fingerprint=fp, paper_id=paper_id,
                    file_paper_id=file_paper_id, source_label=source_label)
@@ -640,6 +644,9 @@ async def create_job(
                 if match is not None:
                     reuse, paper_id, note = match.rubric, match.paper_id, records.same_content_note(match)
                     job["paper_id"] = paper_id
+                    first = records.get_paper(paper_id)
+                    if first is not None and first.title:
+                        job["title"] = title = first.title
         if not is_pdf:
             records.save_signature(file_paper_id, texts["paper.md"])
         if reuse is not None:

@@ -242,6 +242,42 @@ def test_pdf_with_the_same_content_reuses_the_rubric(temp_db, tmp_path, monkeypa
     assert records.get_paper(job["file_paper_id"]).md_job == "jnew"  # 같은 PDF가 다시 오면 이 작업의 글을 쓴다
 
 
+def test_upload_of_the_same_content_reuses_the_rubric_and_title(temp_db, tmp_path, monkeypatch):
+    """웹 업로드(/jobs): 내용이 같은 markdown은 바로, 그 파일을 다시 올리면 같은 파일로 앞 논문의 기준과 제목을 쓴다."""
+    from fastapi.testclient import TestClient
+
+    from web import app as web_app, auth, records, store
+
+    async def _noop():
+        web_app._ready.set()
+
+    monkeypatch.setattr(web_app, "_orchestrate", _noop)
+    monkeypatch.setattr(store, "DATA", tmp_path / "data")
+    monkeypatch.setattr(store, "JOBS_DIR", tmp_path / "data" / "web" / "jobs", raising=False)
+    monkeypatch.setattr(records, "RUBRIC_MODE", "deep")
+    a = paper_text(1)
+    pa = _register(records, tmp_path, "fp-a", a, "deep", job="ja")
+    records.set_paper(pa, title="The Original Title")
+    auth.create_user("admin1", "admin-pass-123", role="admin")
+    md = ("# SOME OTHER HEADING\n\n" + reformatted(a)).encode()
+    with TestClient(web_app.app, base_url="http://testserver") as client:
+        web_app._ready.set()
+        h = {"Origin": "http://testserver"}
+        assert client.post("/login", data={"username": "admin1", "password": "admin-pass-123"}, headers=h,
+                           follow_redirects=False).status_code == 303
+        ids = []
+        for _ in range(2):  # 처음: 내용으로 맞춤, 두 번째: 같은 파일
+            r = client.post("/jobs", files={"paper_file": ("v2.md", md, "text/markdown")}, headers=h,
+                            follow_redirects=False)
+            assert r.status_code == 303, r.text[:500]
+            ids.append(r.headers["location"].rsplit("/", 1)[1])
+    jobs = [store.load(i) for i in ids]
+    for job in jobs:
+        assert job["paper_id"] == pa and job["rubric_from"] == "ja" and job["stage"] == "queued"
+        assert job["title"] == "The Original Title"
+    assert "내용이 같은 논문" in jobs[0]["events"][0]["text"] and "같은 파일" in jobs[1]["events"][0]["text"]
+
+
 def test_match_keeps_the_title_of_the_first_paper(temp_db, tmp_path, monkeypatch, k8s_calls):
     from web import orchestrator, records
 
