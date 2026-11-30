@@ -63,10 +63,13 @@ Item categories:
 
 {count_rule}
 Cover every core contribution, and also what the experiments need in order to run as the paper describes them, even though it is
-not the paper's own contribution: loading each dataset and its splits (or setting up each environment), the pretrained models or
-encoders the paper uses, the evaluation metrics (for example FID or perplexity), and every baseline the paper compares against
-(say where its code comes from if the paper gives it). Write each setting once: settings shared by several experiments go in the
-first section that uses them.
+not the paper's own contribution. First think about the field of the paper and what a reproduction in that field must build or
+set up (for example environments with their observation and action spaces in reinforcement learning, evaluation metrics such as
+FID in image generation, pretrained encoders or language models in NLP, pretrained backbones and the compared methods in vision).
+Then give each of these its own "Code Development" item about implementing or loading it, separate from the items about running
+the experiments: loading each dataset and its splits, setting up each environment, loading each pretrained model or encoder,
+implementing each evaluation metric (for example "The FID metric is implemented"), and implementing every baseline the paper
+compares against (say where its code comes from if the paper gives it).
 Do not write items about the writing, related work, or anything the paper (or the addendum, if given) puts out of scope.
 
 For every item also give "evidence": the passage of the paper (or the addendum) that the requirement comes from,

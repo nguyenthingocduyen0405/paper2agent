@@ -85,14 +85,16 @@ REVIEW = """Below is the complete grading rubric written for reproducing this pa
 Check this rubric against the paper as a careful expert grader would, and list the edits it needs:
 - "add": a requirement that the paper states and a grader would need, but that no item covers (a method step, formula,
   architectural detail, data-processing step, configuration, evaluation setting, metric, or result claim). Check in particular
-  what the experiments need even though it is not the paper's own contribution: loading each dataset and its splits (or each
-  environment), the pretrained models or encoders used, the evaluation metrics, and every baseline the paper compares against.
+  what the experiments need even though it is not the paper's own contribution: loading each dataset and its splits, setting up
+  each environment, loading each pretrained model or encoder, implementing each evaluation metric, and implementing every
+  baseline the paper compares against. Each of these needs its own "Code Development" item about implementing or loading it;
+  an item about running an experiment that uses it does not count.
   target = the number of the section it belongs to. Give the new item.
 - "fix": an item that misstates the paper (a wrong value, formula, setting or claim) or has the wrong category.
   target = the item's number. Give the corrected item.
-- "remove": an item that the paper does not state, that repeats another item (also a setting already stated in an earlier
-  section: keep the first one), or that is a trivial programming step (importing libraries, defining functions, saving
-  files). target = the item's number.
+- "remove": an item that the paper does not state, that repeats another item of the same section, or that is a trivial
+  programming step (importing libraries, defining functions, saving files). target = the item's number. A setting that
+  several experiments use is not a repeat: each experiment is checked in its own code.
 - Items that list the settings of one component one by one (for example the optimizer, its learning rate and its weight
   decay as separate items): "fix" the first of them so that it states all those settings together, and "remove" the others.
 Do not rewrite items that are already correct, and do not split items. Every new or corrected item needs its own
