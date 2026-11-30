@@ -22,6 +22,7 @@ DRAFT = {"title": "Test Paper", "sections": [
                                    item("Use cross entropy loss", "The loss is the cross entropy")]},
     {"name": "Evaluation", "items": [item("Report top-1 accuracy on CIFAR-10", "report top-1 accuracy on the CIFAR-10",
                                           "Result Analysis")]},
+    {"name": "Data", "items": [item("Normalize images with ImageNet statistics", "normalized with ImageNet statistics")]},
 ]}
 ANSWERS = {
     "draft": DRAFT,
@@ -43,6 +44,8 @@ ANSWERS = {
                               {"index": 2, "keep_as_is": True, "children": []}]},
     # 영역 2: 1회차 답이 형식에 맞지 않는다 → 이 영역은 초안 그대로 두고 멈춘다
     "split_r1_s2": "not json",
+    # 영역 3: 형식은 맞지만 이 단계가 채울 필드(items)가 비었다 → 형식이 틀린 답과 같이 멈춘다
+    "split_r1_s3": {"title": "Test Paper", "items": []},
     "review": {"edits": [
         {"action": "remove", "target": "1.4", "reason": "duplicate"},
         {"action": "add", "target": "2", "reason": "missing",
@@ -56,6 +59,7 @@ ANSWERS = {
 
 class FakeLLM:
     calls: list[tuple[str, list[dict]]] = []
+    formats: list[str] = []
     lock = threading.Lock()
 
     def __init__(self, run_dir: Path):
@@ -64,6 +68,7 @@ class FakeLLM:
     def chat(self, step: str, messages: list[dict], **kwargs) -> str:
         with self.lock:
             self.calls.append((step, messages))
+            self.formats.append(json.dumps(kwargs["response_format"], sort_keys=True))
         a = ANSWERS[step]
         return a if isinstance(a, str) else json.dumps(a)
 
@@ -72,20 +77,22 @@ def test_deep_rubric_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     pytest.importorskip("langgraph")  # 에이전트 이미지에만 있다
     from agent import rubric_graph
 
-    FakeLLM.calls = []
+    FakeLLM.calls, FakeLLM.formats = [], []
     monkeypatch.setattr(rubric_graph, "LLM", FakeLLM)
     rubric, title = rubric_graph.make_rubric_deep(tmp_path, PAPER, None)
+    # 답 형식이 모든 호출에서 같아야 claude-bridge에서 논문(system) 캐시를 같이 쓴다
+    assert len(set(FakeLLM.formats)) == 1 and len(FakeLLM.formats) == len(FakeLLM.calls)
 
     assert title == "Test Paper"
     steps = [s for s, _ in FakeLLM.calls]
     assert steps[0] == "draft" and steps[-1] == "review"
-    assert sorted(steps[1:-1]) == ["split_r1_s1", "split_r1_s2", "split_r2_s1", "split_r3_s1"]
+    assert sorted(steps[1:-1]) == ["split_r1_s1", "split_r1_s2", "split_r1_s3", "split_r2_s1", "split_r3_s1"]
     # 논문은 매번 system 메시지에 있고(캐시), user 메시지는 하나다
     for _, messages in FakeLLM.calls:
         assert [m["role"] for m in messages] == ["system", "user"]
         assert PAPER in messages[0]["content"] and PAPER not in messages[1]["content"]
 
-    train, evaluation = rubric["sub_tasks"]
+    train, evaluation, data = rubric["sub_tasks"]
     leaves = [x["requirements"] for x in rubric_graph.tree_leaves(train)]
     # 리프 4개(ResNet, lr, epochs, loss) 중 4번째(loss)는 검토에서 빠졌다
     assert leaves == ["Model is ResNet-18", "Learning rate is 1e-3", "Training runs 50 epochs"]
@@ -93,21 +100,23 @@ def test_deep_rubric_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert optimizer["task_category"] is None and "paper_evidence" not in optimizer  # 나뉜 항목은 리프가 아니다
     assert [x["requirements"] for x in evaluation["sub_tasks"]] == [
         "Report top-1 accuracy on the CIFAR-10 test set", "Resize images to 224x224"]
+    assert [x["requirements"] for x in data["sub_tasks"]] == ["Normalize images with ImageNet statistics"]
     assert all(x["evidence_found"] for x in rubric_graph.tree_leaves(rubric))
     assert rubric["requirements"] == 'The core contributions of the paper "Test Paper" have been reproduced.'
 
     log = json.loads((tmp_path / "prepare" / "rubric_log.json").read_text())
     assert log["split_s1"] == {"r1": 2, "r2": 2, "r3": 0}
-    assert log["split_s2"] == {"r1": "invalid answer, stopped"}
+    assert log["split_s2"] == log["split_s3"] == {"r1": "invalid answer, stopped"}
     assert log["review"] == {"remove": 1, "add": 1, "fix": 1, "skipped": 1}
-    assert log["leaves_before_review"] == 5 and log["leaves"] == 5
+    assert log["leaves_before_review"] == 6 and log["leaves"] == 6
     assert json.loads((tmp_path / "prepare" / "status.json").read_text())["step"] == "done"
     assert (tmp_path / "prepare" / "split_r1_s2.invalid.txt").exists()
+    assert (tmp_path / "prepare" / "split_r1_s3.invalid.txt").exists()
 
     # 다시 돌리면 남긴 답을 쓰고 LLM을 다시 부르지 않는다(형식이 틀렸던 답만 다시 묻는다)
     FakeLLM.calls = []
     rubric_graph.make_rubric_deep(tmp_path, PAPER, None)
-    assert [s for s, _ in FakeLLM.calls] == ["split_r1_s2"]
+    assert sorted(s for s, _ in FakeLLM.calls) == ["split_r1_s2", "split_r1_s3"]
 
 
 def test_rubric_step_label(tmp_path: Path):

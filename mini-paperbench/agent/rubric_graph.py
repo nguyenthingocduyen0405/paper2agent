@@ -12,6 +12,8 @@
 
 논문(과 addendum)은 모든 호출의 system 메시지에 둔다. claude-bridge는 user 메시지를 하나로 합쳐 보내므로
 user 쪽 글은 프롬프트 캐시에 걸리지 않는다. system에 두면 첫 호출 뒤로는 캐시에서 읽는다.
+모든 단계는 같은 답 형식(Answer)을 쓴다. claude-bridge는 답 형식을 StructuredOutput 도구로 바꾸고, 도구 정의는 프롬프트에서
+system보다 앞에 온다. 그래서 단계마다 형식이 다르면 논문이 같아도 캐시를 못 읽는다(같은 형식 95% 읽음, 다른 형식 0%).
 LLM 호출은 agent/llm.py 그대로다 (호출 수 상한, prepare/calls.jsonl 기록, 재시도).
 받은 답은 prepare/<단계>.json에 남긴다. 같은 폴더로 다시 돌리면 이미 받은 답은 다시 묻지 않는다.
 세분화나 검토 답이 형식에 맞지 않으면 그 단계만 건너뛰고 나머지는 계속한다 (초안이 틀리면 실패).
@@ -33,17 +35,18 @@ from typing import Annotated, Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field
 
 from agent.llm import LLM
-from agent.prepare import (COUNT_RULE_FREE, INSTRUCTION_TEMPLATE, SYSTEM, Item, RubricDraft, _norm, rubric_leaf,
-                           rubric_node, rubric_root, tree_leaves, write_atomic)
+from agent.prepare import (COUNT_RULE_FREE, INSTRUCTION_TEMPLATE, SYSTEM, Item, Section, _norm, rubric_leaf, rubric_node,
+                           rubric_root, tree_leaves, write_atomic)
 
 MAX_ROUNDS = 3
 # 동시에 세분화하는 영역 수. claude-bridge는 동시 8개 중 judge 워커 6개 몫 말고 2개를 남겨 둔다(k8s/25-claude-bridge.yaml)
 PARALLEL = int(os.environ.get("RUBRIC_PARALLEL", "2"))
 
-DRAFT = INSTRUCTION_TEMPLATE.format(count_rule=COUNT_RULE_FREE)
+DRAFT = (INSTRUCTION_TEMPLATE.format(count_rule=COUNT_RULE_FREE)
+         + '\nPut the answer in "title" and "sections"; leave "items" and "edits" empty.')
 
 SPLIT = """Below is one section of the grading rubric for reproducing this paper. Its items are numbered.
 
@@ -66,7 +69,8 @@ Rules for children:
 - Each child keeps a category: "Code Development", "Code Execution" or "Result Analysis".
 - Each child needs its own "evidence": the passage of the paper it comes from, copied word for word, about 5 to 40 words.
   Do not paraphrase, translate, or join passages from different places.
-Return exactly one entry per item, in order, with the item's number as "index"."""
+Return exactly one entry per item, in order, with the item's number as "index".
+Put the answer in "items"; leave "title", "sections" and "edits" empty."""
 
 REVIEW = """Below is the complete grading rubric written for reproducing this paper. Items are numbered section.item.
 
@@ -84,17 +88,14 @@ Check this rubric against the paper as a careful expert grader would, and list t
   (importing libraries, defining functions, saving files). target = the item's number.
 Do not rewrite items that are already correct, and do not split items. Every new or corrected item needs its own
 "evidence": the passage of the paper it comes from, copied word for word, about 5 to 40 words.
-Give a short reason for every edit. Return an empty list if nothing needs changing."""
+Give a short reason for every edit. Return an empty list if nothing needs changing.
+Put the answer in "edits"; leave "title", "sections" and "items" empty."""
 
 
 class Split(BaseModel):
     index: int
     keep_as_is: bool
     children: list[Item]
-
-
-class SectionSplit(BaseModel):
-    items: list[Split]
 
 
 class Edit(BaseModel):
@@ -104,8 +105,15 @@ class Edit(BaseModel):
     reason: str
 
 
-class Review(BaseModel):
-    edits: list[Edit]
+class Answer(BaseModel):
+    """모든 단계가 같이 쓰는 답 형식. 단계마다 한 필드만 채운다(맨 위 설명: 형식이 같아야 캐시를 읽는다)."""
+    title: str = Field("", description="Draft only: the paper's title")
+    sections: list[Section] = Field([], description="Draft only: the rubric sections")
+    items: list[Split] = Field([], description="Split only: one entry per numbered item")
+    edits: list[Edit] = Field([], description="Review only: the edits")
+
+
+ANSWER_FORMAT = {"type": "json_schema", "json_schema": {"name": "answer", "schema": Answer.model_json_schema()}}
 
 
 def _merge(a: dict, b: dict) -> dict:
@@ -163,20 +171,23 @@ class RubricGraph:
 
     # ------------------------------------------------------------------ helpers
 
-    def ask(self, step: str, user: str, model: type[BaseModel], name: str) -> BaseModel:
+    def ask(self, step: str, user: str, need: str | None = None) -> Answer:
+        """need: 이 단계 답에 꼭 있어야 하는 필드. 비어 있으면 형식에 맞지 않는 답으로 보고 ValueError를 낸다."""
         cache = self.run_dir / f"{step}.json"
         if cache.exists():
-            return model.model_validate_json(cache.read_text())
+            return Answer.model_validate_json(cache.read_text())
         text = LLM(self.run_dir).chat(
             step, [{"role": "system", "content": self.system}, {"role": "user", "content": user}],
-            response_format={"type": "json_schema", "json_schema": {"name": name, "schema": model.model_json_schema()}})
+            response_format=ANSWER_FORMAT)
         try:
-            parsed = model.model_validate_json(text)
-        except ValidationError:
+            ans = Answer.model_validate_json(text)  # 형식이 틀리면 ValidationError(ValueError의 하위 클래스)
+            if need and not getattr(ans, need):
+                raise ValueError(f"the answer has no {need}")
+        except ValueError:
             (self.run_dir / f"{step}.invalid.txt").write_text(text)
             raise
         write_atomic(cache, text)
-        return parsed
+        return ans
 
     def status(self, **kw) -> None:
         with self._lock:
@@ -193,7 +204,7 @@ class RubricGraph:
 
     def draft(self, state: RubricState) -> dict:
         self.status(step="draft")
-        d = self.ask("draft", DRAFT, RubricDraft, "rubric")
+        d = self.ask("draft", DRAFT, "sections")
         secs = [rubric_node(s.name, [rubric_leaf(i, self.normed) for i in s.items if i.requirement.strip()])
                 for s in d.sections]
         secs = [s for s in secs if s["sub_tasks"]]
@@ -223,8 +234,8 @@ class RubricGraph:
                 ids[f"{si}.{k}"] = x
                 lines.append(f"  {si}.{k} [{x['task_category']}] {x['requirements']}")
         try:
-            rv = self.ask("review", REVIEW.format(rubric="\n".join(lines)), Review, "review")
-        except ValidationError:
+            rv = self.ask("review", REVIEW.format(rubric="\n".join(lines)))
+        except ValueError:
             return {"reviewed": secs, "log": {"review": "invalid answer, skipped", "leaves_before_review": before}}
         removed, counts = set(), Counter()
         for e in rv.edits:
@@ -277,8 +288,8 @@ class RubricGraph:
         listing = sec["requirements"] + "\n" + "\n".join(
             f"{k}. [{x['task_category']}] {x['requirements']}" for k, x in enumerate(lv, 1))
         try:
-            ans = self.ask(f"split_r{r}_s{state['index']}", SPLIT.format(section=listing), SectionSplit, "section_split")
-        except ValidationError:
+            ans = self.ask(f"split_r{r}_s{state['index']}", SPLIT.format(section=listing), "items")
+        except ValueError:
             return {"round": MAX_ROUNDS + 1, "new_ids": [], "log": {f"r{r}": "invalid answer, stopped"}}
         by_idx = {s.index: s for s in ans.items}
         new: list[str] = []
