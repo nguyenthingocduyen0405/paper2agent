@@ -126,10 +126,14 @@ def test_wait_or_warm_hands_over_when_the_warming_worker_fails(r, monkeypatch):
     run, cat = "runA", "Code Development"
     assert worker.wait_or_warm(r, run, cat, "w1")                     # 아무도 안 채웠다: w1이 맡는다
     assert not worker.wait_or_warm(r, run, cat, "w2", wait_sec=0.05)  # w1이 채우는 중: 기다리다 그냥 채점한다
-    worker.warm_done(r, run, cat, ok=False)                           # w1 실패
+    worker.warm_done(r, run, cat, ok=False, consumer="w1")            # w1 실패
     assert worker.wait_or_warm(r, run, cat, "w2")                     # w2가 이어받는다
-    worker.warm_done(r, run, cat, ok=True)
+    worker.warm_done(r, run, cat, ok=True, consumer="w2")
     assert not worker.wait_or_warm(r, run, cat, "w3", wait_sec=0.05)
+    # 늦게 끝난 워커는 이어받은 워커의 표시를 지우지 않는다
+    assert worker.wait_or_warm(r, run, "Code Execution", "w4")
+    worker.warm_done(r, run, "Code Execution", ok=False, consumer="w1")
+    assert r.get(common.k(run, "warming:Code Execution")) == "w4"
     # 다른 종류의 리프는 system 메시지가 달라서 따로 채운다
     assert worker.wait_or_warm(r, run, "Result Analysis", "w3")
 

@@ -41,8 +41,9 @@ MAX_RUN_CACHE = 16
 # multi-run 모드에서 죽은 워커가 들고 있던 항목을 이 간격(초)마다 찾는다(CLAIM_IDLE_SEC보다 훨씬 짧으면 된다)
 RECLAIM_EVERY_SEC = float(os.environ.get("RECLAIM_EVERY_SEC", "15"))
 # 캐시를 채우는 첫 채점을 다른 워커가 기다리는 최대 시간(초). 기다리는 동안에도 메시지를 들고 있으므로
-# 기다린 시간 + 채점 시간이 CLAIM_IDLE_SEC보다 짧아야 다른 워커가 같은 항목을 되찾아 가지 않는다(k8s: 900초 → 225초).
-WARM_WAIT_SEC = float(os.environ.get("WARM_WAIT_SEC", str(min(240.0, CLAIM_IDLE_SEC / 4))))
+# 기다린 시간 + 채점 시간(claude-bridge 최대 600초)이 CLAIM_IDLE_SEC보다 짧아야 다른 워커가 같은 항목을 되찾아 가지
+# 않는다(k8s: 900초 → 120초). 첫 채점이 이보다 오래 걸리면 기다리던 워커는 캐시 없이 채점한다(비용만 더 든다).
+WARM_WAIT_SEC = float(os.environ.get("WARM_WAIT_SEC", str(min(120.0, CLAIM_IDLE_SEC / 6))))
 WARM_POLL_SEC = 2.0
 WARM_TTL_SEC = 3600  # '캐시를 채웠다' 표시를 남겨 두는 시간. 같은 run을 계속 채점하는 동안은 캐시도 살아 있다
 CRITERION_TOKENS = 2_000  # 리프마다 바뀌는 부분(기준 + 채점 지시)의 대략적인 토큰 수
@@ -114,11 +115,12 @@ def wait_or_warm(r, run: str, category: str, consumer: str, wait_sec: float | No
     return False
 
 
-def warm_done(r, run: str, category: str, ok: bool) -> None:
+def warm_done(r, run: str, category: str, ok: bool, consumer: str) -> None:
     warm, warming = _warm_keys(run, category)
     if ok:
         r.set(warm, "1", ex=WARM_TTL_SEC)
-    r.delete(warming)  # 실패했으면 기다리던 워커 하나가 이어받는다
+    if r.get(warming) == consumer:  # 시간이 지나 다른 워커가 이어받았으면 그 워커의 표시는 지우지 않는다
+        r.delete(warming)  # 실패했으면 기다리던 워커 하나가 이어받는다
 
 
 def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
@@ -167,7 +169,7 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
     warming = False if ctx["mock"] else wait_or_warm(r, run, category, consumer)
     if r.exists(k(run, "aborted")):  # 기다리는 동안 중단됐다
         if warming:
-            warm_done(r, run, category, ok=False)
+            warm_done(r, run, category, ok=False, consumer=consumer)
         ack_and_trim()
         return
     started = time.time()
@@ -179,7 +181,7 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
                          mock=ctx["mock"], quick=ctx["quick"])
     except Exception as e:  # ACK하지 않는다 → CLAIM_IDLE_SEC 뒤 다른 워커(또는 자신)가 다시 가져간다
         if warming:
-            warm_done(r, run, category, ok=False)
+            warm_done(r, run, category, ok=False, consumer=consumer)
         r.incr(k(run, "failures"))
         log(f"error on {leaf_id[:8]}: {type(e).__name__}: {str(e)[:200]}")
         if is_fatal_llm_error(e):
@@ -190,7 +192,7 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
         return
     finished = time.time()
     if warming:
-        warm_done(r, run, category, ok=True)
+        warm_done(r, run, category, ok=True, consumer=consumer)
     if r.exists(k(run, "total")) and not r.exists(k(run, "aborted")):
         save({
             "leaf_id": leaf_id,

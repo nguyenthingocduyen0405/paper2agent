@@ -69,9 +69,15 @@ def paper_by_fingerprint(fp: str):
 
 
 def canonical_id(paper_id: int) -> int:
-    """내용이 같은 먼저 올라온 논문이 있으면 그 id(채점 기준과 비교는 그 논문 것을 쓴다). same_as는 늘 맨 처음 논문을 가리킨다."""
+    """내용이 같은 먼저 올라온 논문이 있으면 그 id(채점 기준과 비교는 그 논문 것을 쓴다).
+    same_as는 묶을 때 늘 맨 앞 논문을 가리키게 고쳐 두지만(find_same_content), 혹시 이어져 있어도 끝까지 따라간다."""
+    seen = {paper_id}
     row = get_paper(paper_id)
-    return row.same_as if row is not None and row.same_as else paper_id
+    while row is not None and row.same_as and row.same_as not in seen:
+        paper_id = row.same_as
+        seen.add(paper_id)
+        row = get_paper(paper_id)
+    return paper_id
 
 
 def _auto_mode(mode: str | None) -> str:
@@ -145,7 +151,10 @@ def find_same_content(paper_id: int, text: str, mode: str | None = None) -> Cont
         ev = paper_match.evidence_ratio(quotes, text)
         log.info("paper %s vs %s: similarity %.3f, evidence %.3f (%d quotes)", paper_id, other, sim, ev, len(quotes))
         if ev >= paper_match.MIN_EVIDENCE:
-            set_paper(paper_id, same_as=other)
+            with db.engine().begin() as conn:
+                # 이 논문에 묶여 있던 다른 파일도 새 맨 앞 논문을 가리키게 한다(같은 논문 묶음이 사슬이 되지 않게)
+                conn.execute(update(db.papers).where(db.papers.c.same_as == paper_id).values(same_as=other))
+                conn.execute(update(db.papers).where(db.papers.c.id == paper_id).values(same_as=other))
             return ContentMatch(other, rubric, round(sim, 3), round(ev, 3))
     return None
 
@@ -317,7 +326,12 @@ def after_prepare(job: dict) -> None:
                                                "auto" if job.get("rubric_auto") else "given", job["id"],
                                                mode=meta.get("rubric_mode"))
         if job.get("paper_id") and job.get("title"):
-            set_paper(job["paper_id"], title=job["title"])
+            # 내용이 같은 앞 논문에 묶였으면(paper_id가 그 논문) 그 논문의 제목은 비어 있을 때만 채운다
+            own = job.get("file_paper_id") or job["paper_id"]
+            set_paper(own, title=job["title"])
+            first = get_paper(job["paper_id"]) if own != job["paper_id"] else None
+            if first is not None and not first.title:
+                set_paper(job["paper_id"], title=job["title"])
 
     def content() -> None:
         """이 파일의 글 서명, 그리고 PDF면 그 글을 만든 작업을 남긴다(같은 파일이 다시 오면 그 글을 쓴다)."""

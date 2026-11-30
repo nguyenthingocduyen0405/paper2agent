@@ -200,8 +200,13 @@ def _add_missing_columns(eng: Engine) -> None:
                 raise RuntimeError(f"cannot add NOT NULL column {table.name}.{col.name} to an existing table")
             kind = col.type.compile(dialect=eng.dialect)
             exists = " IF NOT EXISTS" if eng.dialect.name == "postgresql" else ""  # 웹 Pod 둘이 같이 떠도 안전하게
-            with eng.begin() as conn:
-                conn.execute(text(f"ALTER TABLE {table.name} ADD COLUMN{exists} {col.name} {kind}"))
+            try:
+                with eng.begin() as conn:
+                    conn.execute(text(f"ALTER TABLE {table.name} ADD COLUMN{exists} {col.name} {kind}"))
+            except Exception:
+                # SQLite에는 IF NOT EXISTS가 없다: 다른 프로세스가 방금 만들었으면 괜찮다
+                if col.name not in {c["name"] for c in inspect(eng).get_columns(table.name)}:
+                    raise
 
 
 def reset() -> None:

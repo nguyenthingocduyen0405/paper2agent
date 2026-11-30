@@ -161,6 +161,22 @@ def test_find_same_content_reuses_the_rubric_of_the_same_paper_only(temp_db, tmp
     assert records.canonical_id(pd) == pd
 
 
+def test_linking_never_leaves_a_chain(temp_db, tmp_path, monkeypatch):
+    """F가 R에 묶여 있는데 R이 나중에 S에 묶이면 F도 S를 가리킨다."""
+    from web import records
+
+    monkeypatch.setattr(records, "RUBRIC_MODE", "deep")
+    a = paper_text(1)
+    ps = _register(records, tmp_path, "fp-s", a, "deep", job="js")
+    pr = _register(records, tmp_path, "fp-r", reformatted(a), "basic", job="jr")  # 지금 방법의 기준이 없다
+    pf = records.register_paper("fp-f", None, "f.md", "md", None)
+    records.set_paper(pf, same_as=pr)
+    assert records.find_same_content(pr, reformatted(a)).paper_id == ps
+    assert records.get_paper(pf).same_as == ps and records.canonical_id(pf) == ps
+    records.set_paper(ps, same_as=pf)  # 손으로 만든 고리에도 멈춘다
+    assert records.canonical_id(pf) in (pf, ps)
+
+
 def test_rubrics_are_reused_only_for_the_same_design_mode(temp_db, tmp_path, monkeypatch):
     from web import records
 
@@ -224,6 +240,20 @@ def test_pdf_with_the_same_content_reuses_the_rubric(temp_db, tmp_path, monkeypa
     assert json.loads((Path(job["paper_dir"]) / "rubric.json").read_text()) == rubric_from(a)
     assert any("내용이 같은 논문" in e["text"] for e in job["events"])
     assert records.get_paper(job["file_paper_id"]).md_job == "jnew"  # 같은 PDF가 다시 오면 이 작업의 글을 쓴다
+
+
+def test_match_keeps_the_title_of_the_first_paper(temp_db, tmp_path, monkeypatch, k8s_calls):
+    from web import orchestrator, records
+
+    monkeypatch.setattr(records, "RUBRIC_MODE", "deep")
+    a = paper_text(1)
+    pa = _register(records, tmp_path, "fp-a", a, "deep", job="ja")
+    records.set_paper(pa, title="The Original Title")
+    job = _pdf_job(records, tmp_path, reformatted(a))
+    orchestrator.step(job, {"prepare": 1, "agent": 0, "judge": 0, "gpu": 0})
+    assert job["paper_id"] == pa
+    assert records.get_paper(pa).title == "The Original Title"
+    assert records.get_paper(job["file_paper_id"]).title == job["title"]
 
 
 def test_pdf_with_new_content_designs_a_rubric_in_a_second_job(temp_db, tmp_path, monkeypatch, k8s_calls):
