@@ -119,6 +119,46 @@ def test_deep_rubric_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert sorted(s for s, _ in FakeLLM.calls) == ["split_r1_s2", "split_r1_s3"]
 
 
+def test_too_short_draft_is_asked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """모델이 기준을 글로 먼저 쓰고 답에는 한 항목만 넣은 일이 있었다: 그런 초안은 남기지 않고 한 번 더 묻는다."""
+    pytest.importorskip("langgraph")
+    from agent import rubric_graph
+
+    stub = {"title": "Test Paper", "sections": [{"name": "Only", "items": [item("Do everything", "train the ResNet-18 model")]}]}
+    seq = {"draft": [stub, DRAFT]}
+
+    class Flaky(FakeLLM):
+        def chat(self, step, messages, **kwargs):
+            if step in seq and seq[step]:
+                with self.lock:
+                    self.calls.append((step, messages))
+                return json.dumps(seq[step].pop(0))
+            return super().chat(step, messages, **kwargs)
+
+    FakeLLM.calls, FakeLLM.formats = [], []
+    monkeypatch.setattr(rubric_graph, "LLM", Flaky)
+    rubric, _ = rubric_graph.make_rubric_deep(tmp_path, PAPER, None)
+    assert [s for s, _ in FakeLLM.calls].count("draft") == 2
+    assert (tmp_path / "prepare" / "draft.invalid.txt").exists()
+    assert json.loads((tmp_path / "prepare" / "draft.json").read_text()) == DRAFT
+    assert len(rubric["sub_tasks"]) == 3
+
+    # 두 번 다 짧으면 실패한다(한 항목짜리 기준으로 채점하지 않는다)
+    seq["draft"] = [stub, stub]
+    (tmp_path / "again").mkdir()
+    with pytest.raises(ValueError, match="only 1 items"):
+        rubric_graph.make_rubric_deep(tmp_path / "again", PAPER, None)
+
+
+def test_draft_problem_threshold():
+    from agent.prepare import Item, Section, draft_problem
+
+    one = [Section(name="s", items=[Item(requirement="r", category="Code Development", evidence="e")])]
+    assert draft_problem(one, 1_000) and draft_problem(one, 50_000)
+    three = [Section(name="s", items=[Item(requirement=f"r{i}", category="Code Development", evidence="e") for i in range(3)])]
+    assert draft_problem(three, 1_000) is None and "expected at least 8" in draft_problem(three, 50_000)
+
+
 def test_rubric_step_label(tmp_path: Path):
     from web.views import _rubric_step_label
 

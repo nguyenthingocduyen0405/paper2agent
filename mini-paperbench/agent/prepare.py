@@ -63,10 +63,10 @@ Item categories:
 
 {count_rule}
 Cover every core contribution, and also what the experiments need in order to run as the paper describes them, even though it is
-not the paper's own contribution. First think about the field of the paper and what a reproduction in that field must build or
-set up (for example environments with their observation and action spaces in reinforcement learning, evaluation metrics such as
-FID in image generation, pretrained encoders or language models in NLP, pretrained backbones and the compared methods in vision).
-Then give each of these its own "Code Development" item about implementing or loading it, separate from the items about running
+not the paper's own contribution. Consider what a reproduction in the paper's field must build or set up (for example
+environments with their observation and action spaces in reinforcement learning, evaluation metrics such as FID in image
+generation, pretrained encoders or language models in NLP, pretrained backbones and the compared methods in vision), and
+give each of these its own "Code Development" item about implementing or loading it, separate from the items about running
 the experiments: loading each dataset and its splits, setting up each environment, loading each pretrained model or encoder,
 implementing each evaluation metric (for example "The FID metric is implemented"), and implementing every baseline the paper
 compares against (say where its code comes from if the paper gives it).
@@ -75,8 +75,17 @@ Do not write items about the writing, related work, or anything the paper (or th
 For every item also give "evidence": the passage of the paper (or the addendum) that the requirement comes from,
 copied word for word, about 5 to 40 words, so that a reader can find it in the paper. Do not paraphrase, translate, or join passages
 from different places. If the requirement rests on a formula or a table, copy a sentence that introduces it or the table caption.
-Also return the paper's title exactly as written in the paper, in normal capitalization."""
+Also return the paper's title exactly as written in the paper, in normal capitalization.
+Put the complete rubric in the answer itself; do not write it out as text first."""
 INSTRUCTION = INSTRUCTION_TEMPLATE.format(count_rule=COUNT_RULE)
+
+
+def draft_problem(sections: list, text_len: int) -> str | None:
+    """초안이 너무 짧으면 그 이유. 모델이 기준을 글로 먼저 쓰고 답(JSON)에는 한두 항목만 넣은 일이 있었다
+    (115k자 논문에 1개). 이런 답은 형식은 맞아도 쓸 수 없으므로 다시 묻는다."""
+    n = sum(1 for s in sections for i in s.items if i.requirement.strip())
+    need = 8 if text_len >= 20_000 else 3
+    return f"the rubric draft has only {n} items (expected at least {need})" if n < need else None
 
 
 class Item(BaseModel):
@@ -189,10 +198,16 @@ def make_rubric(paper_dir: Path, paper_md: str, addendum: str | None) -> RubricD
     if addendum:
         messages.append({"role": "user", "content": f"The addendum below clarifies the paper and the scope of the reproduction:\n<addendum>\n{addendum}\n</addendum>"})
     messages.append({"role": "user", "content": INSTRUCTION})
-    text = LLM(run_dir).chat("rubric", messages, response_format={
-        "type": "json_schema", "json_schema": {"name": "rubric", "schema": RubricDraft.model_json_schema()}})
-    (run_dir / "rubric_raw.json").write_text(text)
-    return RubricDraft.model_validate_json(text)
+    for attempt in (1, 2):  # 너무 짧은 초안(draft_problem)은 한 번 더 묻는다
+        text = LLM(run_dir).chat("rubric", messages, response_format={
+            "type": "json_schema", "json_schema": {"name": "rubric", "schema": RubricDraft.model_json_schema()}})
+        (run_dir / "rubric_raw.json").write_text(text)
+        draft = RubricDraft.model_validate_json(text)
+        problem = draft_problem(draft.sections, len(paper_md))
+        if problem is None:
+            return draft
+        print(f"attempt {attempt}: {problem}", flush=True)
+    raise ValueError(problem)
 
 
 def main() -> None:

@@ -38,8 +38,8 @@ from langgraph.types import Send
 from pydantic import BaseModel, Field
 
 from agent.llm import LLM
-from agent.prepare import (COUNT_RULE_FREE, INSTRUCTION_TEMPLATE, SYSTEM, Item, Section, _norm, rubric_leaf, rubric_node,
-                           rubric_root, tree_leaves, write_atomic)
+from agent.prepare import (COUNT_RULE_FREE, INSTRUCTION_TEMPLATE, SYSTEM, Item, Section, _norm, draft_problem,
+                           rubric_leaf, rubric_node, rubric_root, tree_leaves, write_atomic)
 
 MAX_ROUNDS = 3
 # 동시에 세분화하는 영역 수. claude-bridge는 동시 8개 중 judge 워커 6개 몫 말고 2개를 남겨 둔다(k8s/25-claude-bridge.yaml)
@@ -182,8 +182,9 @@ class RubricGraph:
 
     # ------------------------------------------------------------------ helpers
 
-    def ask(self, step: str, user: str, need: str | None = None) -> Answer:
-        """need: 이 단계 답에 꼭 있어야 하는 필드. 비어 있으면 형식에 맞지 않는 답으로 보고 ValueError를 낸다."""
+    def ask(self, step: str, user: str, need: str | None = None, check=None) -> Answer:
+        """need: 이 단계 답에 꼭 있어야 하는 필드. 비어 있으면 형식에 맞지 않는 답으로 보고 ValueError를 낸다.
+        check: 답을 받아 문제가 있으면 그 이유(문자열)를 돌려주는 함수. 문제가 있으면 남기지 않고 ValueError를 낸다."""
         cache = self.run_dir / f"{step}.json"
         if cache.exists():
             return Answer.model_validate_json(cache.read_text())
@@ -194,6 +195,8 @@ class RubricGraph:
             ans = Answer.model_validate_json(text)  # 형식이 틀리면 ValidationError(ValueError의 하위 클래스)
             if need and not getattr(ans, need):
                 raise ValueError(f"the answer has no {need}")
+            if check and (problem := check(ans)):
+                raise ValueError(problem)
         except ValueError:
             (self.run_dir / f"{step}.invalid.txt").write_text(text)
             raise
@@ -215,7 +218,13 @@ class RubricGraph:
 
     def draft(self, state: RubricState) -> dict:
         self.status(step="draft")
-        d = self.ask("draft", DRAFT, "sections")
+        for attempt in (1, 2):  # 너무 짧은 초안(prepare.draft_problem)은 한 번 더 묻는다. 두 번 다 짧으면 실패
+            try:
+                d = self.ask("draft", DRAFT, "sections", check=lambda a: draft_problem(a.sections, len(self.system)))
+                break
+            except ValueError:
+                if attempt == 2:
+                    raise
         secs = [rubric_node(s.name, [rubric_leaf(i, self.normed) for i in s.items if i.requirement.strip()])
                 for s in d.sections]
         secs = [s for s in secs if s["sub_tasks"]]
