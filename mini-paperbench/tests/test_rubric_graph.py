@@ -122,3 +122,19 @@ def test_rubric_step_label(tmp_path: Path):
     assert _rubric_step_label(tmp_path) == "채점 기준 설계 (전체 검토)"
     status.write_text("{broken")
     assert _rubric_step_label(tmp_path) == "채점 기준 설계"
+
+
+def test_collapse_single():
+    pytest.importorskip("langgraph")
+    from agent.rubric_graph import collapse_single
+
+    def n(name, *kids):
+        return {"id": name, "requirements": name, "sub_tasks": list(kids)}
+
+    section = n("S", n("a", n("a1", n("a1x"))), n("b", n("b1"), n("b2")))
+    collapse_single(section)
+    assert [c["id"] for c in section["sub_tasks"]] == ["a1x", "b"]  # a > a1 > a1x 사슬은 리프 하나로
+    assert [c["id"] for c in section["sub_tasks"][1]["sub_tasks"]] == ["b1", "b2"]
+    only = n("S", n("x"))
+    collapse_single(only)
+    assert [c["id"] for c in only["sub_tasks"]] == ["x"]  # 영역 노드는 그대로 둔다

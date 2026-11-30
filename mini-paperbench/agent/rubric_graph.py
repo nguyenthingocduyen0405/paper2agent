@@ -260,6 +260,8 @@ class RubricGraph:
         return {"reviewed": secs, "log": {"review": dict(counts), "leaves_before_review": before}}
 
     def finish(self, state: RubricState) -> dict:
+        for s in state["reviewed"]:
+            collapse_single(s)
         root = rubric_root(state["title"], state["reviewed"])
         self.status(step="done")
         return {"rubric": root, "log": {"leaves": len(tree_leaves(root))}}
@@ -305,6 +307,15 @@ class RubricGraph:
         if r == 2:  # 2회차는 1회차 결과와 상관없이 모든 리프를 다시 본다
             return "split"
         return "split" if state["new_ids"] else END
+
+
+def collapse_single(node: dict) -> None:
+    """하위 항목이 하나만 남은 항목(검토에서 형제가 빠진 경우)은 그 하위 항목으로 바꾼다. 리프는 그대로다.
+    영역 노드 자체는 바꾸지 않는다."""
+    for i, c in enumerate(node["sub_tasks"]):
+        collapse_single(c)
+        if len(c["sub_tasks"]) == 1:
+            node["sub_tasks"][i] = c["sub_tasks"][0]
 
 
 def paper_system(paper_md: str, addendum: str | None) -> str:
