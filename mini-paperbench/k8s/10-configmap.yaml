@@ -12,9 +12,10 @@ data:
   # Gemini로 돌아가려면 위 두 줄을 아래 값으로 바꾸고 .env의 LLM_API_KEY에 Gemini 키를 넣는다.
   # LLM_BASE_URL: "https://generativelanguage.googleapis.com/v1beta/openai/"
   # LLM_MODEL: "gemini-3.5-flash-lite"
-  # 논문만 올렸을 때 채점 기준을 만드는 방법(agent/prepare.py). basic: 호출 1회, 20~40개.
-  # deep: LangGraph로 초안 → 영역별 세분화(최대 3번) → 전체 검토. 항목이 약 4배라 검증 시간도 그만큼 늘어난다
-  RUBRIC_MODE: "basic"
+  # 논문만 올렸을 때 채점 기준을 만드는 방법(agent/prepare.py).
+  # deep(기본): LangGraph로 초안 → 영역별 세분화(최대 3번) → 전체 검토. 항목이 basic의 약 4배라 검증 시간도 그만큼 늘어난다
+  # basic: 호출 1회, 20~40개
+  RUBRIC_MODE: "deep"
   RUBRIC_PARALLEL: "2"   # deep에서 동시에 세분화하는 영역 수
   RATE_LIMIT_RPM: "30"
   RATE_LIMIT_TPM: "400000"
