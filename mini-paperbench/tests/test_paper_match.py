@@ -253,7 +253,8 @@ def test_match_keeps_the_title_of_the_first_paper(temp_db, tmp_path, monkeypatch
     orchestrator.step(job, {"prepare": 1, "agent": 0, "judge": 0, "gpu": 0})
     assert job["paper_id"] == pa
     assert records.get_paper(pa).title == "The Original Title"
-    assert records.get_paper(job["file_paper_id"]).title == job["title"]
+    # 이 파일의 첫 제목줄 대신 같은 논문의 제목을 쓴다
+    assert job["title"] == "The Original Title" == records.get_paper(job["file_paper_id"]).title
 
 
 def test_pdf_with_new_content_designs_a_rubric_in_a_second_job(temp_db, tmp_path, monkeypatch, k8s_calls):

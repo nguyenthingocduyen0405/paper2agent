@@ -178,6 +178,12 @@ def _same_content_rubric(job: dict) -> bool:
         return False
     records.use_rubric(job, match.rubric, paper_dir)
     job.update(paper_id=match.paper_id, rubric_auto=False)
+    first = records.get_paper(match.paper_id)
+    if first is not None and first.title:
+        # 글로만 바꾼 PDF의 제목은 첫 제목줄이라 'Abstract' 같은 것이 되기 쉽다. 같은 논문의 제목(설계할 때 LLM이 읽은 것)을 쓴다
+        meta_path = paper_dir / "meta.json"
+        meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
+        meta_path.write_text(json.dumps({**meta, "title": first.title}, ensure_ascii=False))
     store.add_event(job, records.same_content_note(match))
     return True
 
