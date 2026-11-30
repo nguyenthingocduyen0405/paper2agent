@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 
 from judge.common import connect, expire_run, k
-from web import blob, gpu, k8s, records, store
+from web import blob, gpu, k8s, records, scoring, store
 
 log = logging.getLogger("orchestrator")
 MAX_AGENT_JOBS = int(os.environ.get("MAX_AGENT_JOBS", "3"))
@@ -160,9 +160,9 @@ def _judge_fail(job: dict, message: str, detail: str = "") -> None:
 
 
 def _score(job: dict) -> dict:
+    """충족·검증 항목 수와 채점 기준 트리의 가중치로 계산한 점수(web/scoring.py)."""
     data = json.loads((store.RESULTS / f"{job['judge_run']}.json").read_text())
-    ok = [v for v in data["leaves"].values() if "error" not in v]
-    return {"passed": sum(v["score"] for v in ok), "judged": len(ok), "errors": len(data["leaves"]) - len(ok)}
+    return scoring.run_score(job["paper_dir"], data["leaves"])
 
 
 def _same_content_rubric(job: dict) -> bool:

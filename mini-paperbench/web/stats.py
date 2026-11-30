@@ -98,13 +98,16 @@ def overview(user: dict) -> dict:
 
         paper_q = (select(p.c.id, p.c.title, p.c.kind, func.count(j.c.id).label("runs"),
                           func.sum(j.c.score_passed).label("passed"), func.sum(j.c.score_judged).label("judged"),
+                          func.avg(j.c.score_weighted).label("weighted"),
                           func.max(j.c.created_at).label("last"))
                    .select_from(p.join(j, j.c.paper_id == p.c.id))
                    .where(j.c.status == "done").group_by(p.c.id, p.c.title, p.c.kind).order_by(func.max(j.c.created_at).desc()))
         if user["role"] not in store.SEE_ALL_ROLES:
             paper_q = paper_q.where(j.c.user_id == user["id"])
+        # 점수: 채점 기준 트리 가중치 점수(web/scoring.py)의 평균. 그 값이 없는 예전 작업뿐이면 충족 항목 수의 비율
         papers = [{"id": r.id, "title": r.title or "(제목 없음)", "kind": r.kind, "runs": r.runs, "last": r.last,
-                   "pct": round(100 * (r.passed or 0) / r.judged) if r.judged else None}
+                   "pct": round(100 * r.weighted) if r.weighted is not None else
+                   (round(100 * (r.passed or 0) / r.judged) if r.judged else None)}
                   for r in conn.execute(paper_q).all()]
 
         users = []
@@ -177,7 +180,8 @@ def compare(paper_id: int, user: dict, rubric_id: int | None = None) -> dict | N
         rows.append({"requirement": it.requirement, "section": it.section, "cells": cells, "differs": len(marks) > 1})
     columns = [{"id": col.id, "created_at": col.created_at, "model": "모의 채점" if col.mock else (col.llm_model or "?"),
                 "passed": col.score_passed, "judged": col.score_judged,
-                "pct": round(100 * col.score_passed / col.score_judged) if col.score_judged else None,
+                "pct": round(100 * col.score_weighted) if getattr(col, "score_weighted", None) is not None else
+                (round(100 * col.score_passed / col.score_judged) if col.score_judged else None),
                 "minutes": round((col.finished_at - col.created_at) / 60, 1) if col.finished_at else None,
                 "input": tokens.get(col.id, (0, 0))[0], "output": tokens.get(col.id, (0, 0))[1]} for col in cols]
     others = [{"id": row.id, "status": row.status, "created_at": row.created_at, "rubric_id": row.rubric_id}

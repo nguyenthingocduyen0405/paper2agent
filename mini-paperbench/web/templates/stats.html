@@ -96,7 +96,7 @@
   <h2 class="pad">논문별 결과</h2>
   {% if papers %}
   <table class="list">
-    <thead><tr><th>논문</th><th>끝난 작업</th><th>평균 충족률</th><th class="hide-sm">마지막 작업</th></tr></thead>
+    <thead><tr><th>논문</th><th>끝난 작업</th><th title="채점 기준 트리의 가중치로 계산한 점수의 평균(예전 작업은 충족 항목 비율)">평균 점수</th><th class="hide-sm">마지막 작업</th></tr></thead>
     <tbody>
       {% for p in papers %}
       <tr class="click" data-href="/papers/{{ p.id }}">

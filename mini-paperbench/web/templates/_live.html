@@ -172,9 +172,14 @@
       {% endif %}
       <div class="stats">
         <div class="stat">
-          <div class="muted small">자동 검증</div>
+          <div class="muted small">자동 검증 점수</div>
+          {% if res.score_pct is not none %}
+          <div class="num">{{ res.score_pct }}<span class="of">%</span></div>
+          <div class="small muted" title="채점 기준 트리의 가중치로 계산(PaperBench 방식): 영역마다 비중이 같아서 잘게 나뉜 항목이 많은 영역에 끌려가지 않습니다">항목 충족 {{ res.passed }} / {{ res.judged }}{% if res.partial %}, 부분 충족 {{ res.partial }}{% endif %}{% if repair and repair.state == 'done' %}, 고치기 전 {% if res.before_score_pct is not none %}{{ res.before_score_pct }}%{% else %}{{ repair.before.passed }} / {{ repair.before.judged }}{% endif %}{% endif %}</div>
+          {% else %}
           <div class="num">{{ res.passed }}<span class="of"> / {{ res.judged }}</span></div>
           <div class="small muted">항목 충족 ({{ res.pct }}%){% if res.partial %}, 부분 충족 {{ res.partial }}{% endif %}{% if repair and repair.state == 'done' %}, 고치기 전 {{ repair.before.passed }} / {{ repair.before.judged }}{% endif %}</div>
+          {% endif %}
         </div>
         <div class="stat">
           <div class="muted small">만든 파일</div>

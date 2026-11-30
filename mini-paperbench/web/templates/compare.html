@@ -29,7 +29,7 @@
       </tr>
       <tr class="sumrow">
         <th>충족 / 검증</th>
-        {% for c in columns %}<th>{{ c.passed }} / {{ c.judged }}{% if c.pct is not none %} <span class="muted">({{ c.pct }}%)</span>{% endif %}</th>{% endfor %}
+        {% for c in columns %}<th>{{ c.passed }} / {{ c.judged }}{% if c.pct is not none %} <span class="muted" title="채점 기준 트리 가중치 점수">(점수 {{ c.pct }}%)</span>{% endif %}</th>{% endfor %}
       </tr>
       <tr class="sumrow">
         <th>걸린 시간, 토큰(입력/출력)</th>

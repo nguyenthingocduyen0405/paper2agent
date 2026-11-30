@@ -10,7 +10,7 @@ from pathlib import Path
 
 from judge.common import k
 from judge.rubric import load_leaves
-from web import gpu, k8s, orchestrator, store
+from web import gpu, k8s, orchestrator, scoring, store
 
 KST = timezone(timedelta(hours=9))
 AGENT_CALL_LIMIT = 50  # agent/llm.py의 MAX_CALLS
@@ -241,10 +241,16 @@ def results(job: dict) -> dict | None:
     ok = [x for x in items if not x["error"]]
     passed = sum(x["score"] for x in ok)
     partial = sum(1 for x in ok if x["verdict"] == "partial")
+    # 점수(score_pct): 채점 기준 트리의 가중치로 계산한 점수(web/scoring.py). pct는 충족 항목 수의 비율이다
+    score_pct = scoring.pct(scoring.run_score(job["paper_dir"], _leaves(path)))
+    before_pct = None
+    if rep.get("after") and rep.get("first_run"):
+        before_pct = scoring.pct(scoring.run_score(job["paper_dir"], _leaves(store.RESULTS / f"{rep['first_run']}.json")))
     # failed = 충족하지 못한 항목 전체(부분 충족 + 미충족). graded3: 3단계 판정으로 검증한 작업인가
     return {"rows": items, "judged": len(ok), "passed": passed, "failed": len(ok) - passed,
             "partial": partial, "unmet": len(ok) - passed - partial, "graded3": any(x["graded3"] for x in ok),
             "errors": len(items) - len(ok), "pct": round(100 * passed / len(ok)) if ok else 0,
+            "score_pct": score_pct, "before_score_pct": before_pct,
             "files": files_in(Path(job["submission_dir"]))}
 
 
@@ -294,9 +300,12 @@ def summary(job: dict) -> str:
     if job["status"] == "done":
         s = job.get("score") or {}
         text = f"충족 {s.get('passed', '?')}/{s.get('judged', '?')}"
+        if s.get("weighted") is not None:
+            text = f"점수 {scoring.pct(s)}% · " + text
         rep = job.get("repair") or {}
         if rep.get("after"):
-            text += f" (고치기 전 {rep['before']['passed']}/{rep['before']['judged']})"
+            b = rep["before"]
+            text += f" (고치기 전 {scoring.pct(b)}%)" if b.get("weighted") is not None else f" (고치기 전 {b['passed']}/{b['judged']})"
         g = job.get("gpu") or {}
         if gpu.is_active(job):
             text += f", GPU {GPU_STATUS.get(g['status'], (g['status'], ''))[0]}"
@@ -731,11 +740,13 @@ def report_md(job: dict) -> str | None:
     elif rv and rv["state"] == "undone":
         method += " 첫 검증 뒤 코드를 고치려 했지만 되돌리고 첫 검증 결과를 썼습니다."
     method += " 공용 GPU에서 코드를 실행해 실행 기록으로도 검증했습니다." if ran else " 코드는 실행하지 않았습니다."
-    result = f"{res['judged']}개 항목 중 {res['passed']}개 충족({res['pct']}%)"
+    result = (f"점수 {res['score_pct']}%(채점 기준 트리의 가중치 반영, PaperBench 방식), " if res["score_pct"] is not None else "")
+    result += f"{res['judged']}개 항목 중 {res['passed']}개 충족({res['pct']}%)"
     result += f", {_gap(res['partial'], res['unmet'], res['graded3'])}." if res["failed"] else "."
     if repaired:
         b = rv["before"]
-        result += f" 첫 검증: {b['judged']}개 항목 중 {b['passed']}개 충족."
+        result += (f" 첫 검증: 점수 {res['before_score_pct']}%, " if res["before_score_pct"] is not None else " 첫 검증: ")
+        result += f"{b['judged']}개 항목 중 {b['passed']}개 충족."
     if res["errors"]:
         result += f" 검증하지 못한 항목 {res['errors']}개."
     if ex:

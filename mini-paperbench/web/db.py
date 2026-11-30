@@ -101,6 +101,7 @@ jobs = Table(
     Column("score_passed", Integer),
     Column("score_judged", Integer),
     Column("score_errors", Integer),
+    Column("score_weighted", Float),                      # 채점 기준 트리 가중치 점수 0~1(web/scoring.py). 예전 작업은 비어 있다
     Column("archived_at", Float),                         # 결과를 S3에 올린 시각
     Column("doc", Text, nullable=False),
 )
