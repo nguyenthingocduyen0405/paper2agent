@@ -14,6 +14,10 @@ own experiments only: do not expose it to other users.
                         instead of executing here
     message history   → system prompt + a rendered transcript (the SDK cannot
                         take prior assistant/tool messages directly)
+    system prompt     → written to a temporary file (--system-prompt-file): as a
+                        command-line argument it is capped at 128 KiB by Linux,
+                        and callers put whole papers and submissions there so
+                        that Claude's prompt cache can reuse them
     stream=true       → SSE chunks: text deltas, then tool_calls, then [DONE]
 """
 
@@ -56,6 +60,9 @@ SEMAPHORE = asyncio.Semaphore(int(os.environ.get("BRIDGE_MAX_CONCURRENCY", "2"))
 TIMEOUT = float(os.environ.get("BRIDGE_TIMEOUT_SECONDS", "300"))
 # Empty working directory: no CLAUDE.md or project settings get picked up.
 WORKDIR = tempfile.mkdtemp(prefix="claude-bridge-")
+# System prompts go to files here, not on the command line: Linux refuses a single argument over 128 KiB
+# (MAX_ARG_STRLEN) and the judge's system prompt (paper + submission) is often larger.
+SYSTEM_DIR = tempfile.mkdtemp(prefix="claude-bridge-system-")
 
 BRIDGE_NOTE = (
     "You are running behind an API bridge: the transcript below is the conversation so far. "
@@ -146,6 +153,13 @@ def resolve_model(requested: str | None) -> str:
     return DEFAULT_MODEL
 
 
+def _write_system(text: str) -> str:
+    fd, path = tempfile.mkstemp(prefix="system-", suffix=".txt", dir=SYSTEM_DIR)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    return path
+
+
 async def run_claude(body: dict) -> AsyncIterator[tuple[str, Any]]:
     """Yields ("text", str) deltas, then ("tool_calls", [...]) and ("done", finish_reason)."""
     messages = body.get("messages") or []
@@ -164,9 +178,10 @@ async def run_claude(body: dict) -> AsyncIterator[tuple[str, Any]]:
     elif response_format.get("type") == "json_object":
         system += "\n\nReply with one JSON object and nothing else."
 
+    system_path = _write_system(system) if system else None
     options = ClaudeAgentOptions(
         model=resolve_model(body.get("model")),
-        system_prompt=system or None,
+        system_prompt={"type": "file", "path": system_path} if system_path else None,
         tools=[],  # no built-in Claude Code tools (Bash, Read, ...)
         mcp_servers={MCP_SERVER: create_sdk_mcp_server(MCP_SERVER, tools=tools)} if tools else {},
         allowed_tools=[f"{MCP_PREFIX}{t.name}" for t in tools],
@@ -182,7 +197,15 @@ async def run_claude(body: dict) -> AsyncIterator[tuple[str, Any]]:
         env={"ENABLE_TOOL_SEARCH": "false", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"},
         extra_args={"no-session-persistence": None},
     )
+    try:
+        async for item in _stream(prompt, options, schema):
+            yield item
+    finally:
+        if system_path:
+            os.unlink(system_path)
 
+
+async def _stream(prompt: str, options: ClaudeAgentOptions, schema: dict | None) -> AsyncIterator[tuple[str, Any]]:
     calls: list[dict] = []
     seen: set[str] = set()
     async for msg in query(prompt=prompt, options=options):
