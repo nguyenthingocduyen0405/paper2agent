@@ -3,7 +3,9 @@
 웹에서 PDF를 올렸거나 rubric.json 없이 올렸을 때 에이전트(P1~P5)보다 먼저 돈다.
 결과는 paper-dir 안에 생긴다. 이미 있으면 건너뛴다(다시 실행해도 안전하다).
   paper.md     PDF에서 뽑은 본문 (pymupdf4llm)
-  rubric.json  PaperBench 형식 채점 기준 (LLM 1회 호출, JSON 스키마 출력)
+  rubric.json  PaperBench 형식 채점 기준. 만드는 방법은 환경 변수 RUBRIC_MODE가 정한다
+               basic(기본): LLM 1회 호출로 영역 > 항목 2단계, 20~40개 (JSON 스키마 출력)
+               deep: agent/rubric_graph.py (LangGraph). 초안 → 영역별 세분화 최대 3번 → 전체 검토, 4~5단계 트리
   meta.json    {"title": ..., "rubric_generated": true/false}
   prepare/calls.jsonl  LLM 호출 기록
 
@@ -24,6 +26,7 @@ from pydantic import BaseModel, Field
 
 from agent.llm import LLM
 
+RUBRIC_MODE = os.environ.get("RUBRIC_MODE", "basic")
 MIN_ITEMS, MAX_ITEMS = 20, 40
 # 논문 본문 상한(글자 수). 에이전트는 매 호출에 논문 전체와 지금까지 쓴 코드를 함께 보내므로 넉넉히 남겨 둔다.
 # PaperBench 논문 가운데 가장 긴 것이 약 19만 자다.
@@ -35,7 +38,13 @@ SYSTEM = """You are an expert ML researcher who writes grading rubrics for paper
 A reproduction is a codebase written from scratch that implements the paper's methods and experiments.
 An automated judge reads the submitted code and decides pass or fail for each rubric item, so every item must be specific and checkable."""
 
-INSTRUCTION = f"""Write the grading rubric for reproducing this paper.
+# 항목 수 규칙. deep 모드(agent/rubric_graph.py)는 상한 없는 규칙을 쓴다: 상한을 없애도 항목은 늘지 않았고(2026-11-27 실험)
+# 항목을 늘리는 것은 뒤의 세분화 단계다
+COUNT_RULE = f'Write {MIN_ITEMS} to {MAX_ITEMS} items in total, at least two thirds of them "Code Development".'
+COUNT_RULE_FREE = ("There is no fixed number of items: write as many as the paper needs so that a careful expert grader "
+                   'could check every requirement of the reproduction. At least two thirds of them must be "Code Development".')
+
+INSTRUCTION_TEMPLATE = """Write the grading rubric for reproducing this paper.
 
 Group the items into sections, one per core contribution or experiment of the paper (usually 3 to 8 sections).
 Each item must:
@@ -49,13 +58,14 @@ Item categories:
 - "Code Execution": running the code produces something (a training run completes, a results file is written).
 - "Result Analysis": the produced results match or support a specific claim of the paper (a number in a table, a trend in a figure).
 
-Write {MIN_ITEMS} to {MAX_ITEMS} items in total, at least two thirds of them "Code Development".
+{count_rule}
 Cover every core contribution. Do not write items about the writing, related work, or anything the paper (or the addendum, if given) puts out of scope.
 
 For every item also give "evidence": the passage of the paper (or the addendum) that the requirement comes from,
 copied word for word, about 5 to 40 words, so that a reader can find it in the paper. Do not paraphrase, translate, or join passages
 from different places. If the requirement rests on a formula or a table, copy a sentence that introduces it or the table caption.
 Also return the paper's title exactly as written in the paper, in normal capitalization."""
+INSTRUCTION = INSTRUCTION_TEMPLATE.format(count_rule=COUNT_RULE)
 
 
 class Item(BaseModel):
@@ -121,28 +131,41 @@ def evidence_found(quote: str, sources: list[str]) -> bool:
     return any(all(p in src for p in parts) for src in sources)
 
 
-def build_rubric(draft: RubricDraft, sources: list[str] | None = None) -> dict:
-    """LLM 초안(섹션 > 항목)을 PaperBench 루브릭 트리로 바꾼다. 리프는 sub_tasks가 빈 노드.
-    리프에는 PaperBench 형식에 없는 paper_evidence(논문 근거 문장)와 evidence_found(원문에서 찾았는가)를 덧붙인다.
-    judge는 requirements만 읽으므로 채점에는 영향이 없다."""
-    normed = [_norm(s) for s in sources or [] if s]
+def rubric_node(requirements: str, sub_tasks: list, category: str | None = None) -> dict:
+    return {"id": str(uuid.uuid4()), "requirements": requirements.strip(), "weight": 1,
+            "sub_tasks": sub_tasks, "task_category": category, "finegrained_task_category": None}
 
-    def node(requirements: str, sub_tasks: list, category: str | None = None) -> dict:
-        return {"id": str(uuid.uuid4()), "requirements": requirements.strip(), "weight": 1,
-                "sub_tasks": sub_tasks, "task_category": category, "finegrained_task_category": None}
 
-    def leaf(item: Item) -> dict:
-        n = node(item.requirement, [], item.category)
-        n["paper_evidence"] = " ".join(item.evidence.split())
-        n["evidence_found"] = evidence_found(item.evidence, normed)
-        return n
+def rubric_leaf(item: Item, normed: list[str]) -> dict:
+    """리프에는 PaperBench 형식에 없는 paper_evidence(논문 근거 문장)와 evidence_found(원문에서 찾았는가)를 덧붙인다.
+    judge는 requirements만 읽으므로 채점에는 영향이 없다. normed는 _norm을 거친 논문(과 addendum)."""
+    n = rubric_node(item.requirement, [], item.category)
+    n["paper_evidence"] = " ".join(item.evidence.split())
+    n["evidence_found"] = evidence_found(item.evidence, normed)
+    return n
 
-    sections = [node(s.name, [leaf(i) for i in s.items if i.requirement.strip()]) for s in draft.sections]
+
+def tree_leaves(node: dict) -> list[dict]:
+    """깊이와 상관없이 리프(sub_tasks가 빈 노드)를 순서대로."""
+    if not node["sub_tasks"]:
+        return [node]
+    return [x for c in node["sub_tasks"] for x in tree_leaves(c)]
+
+
+def rubric_root(title: str, sections: list[dict]) -> dict:
+    """영역 노드들을 루트 아래에 둔다. 빈 영역은 빼고, 코드 구현 항목이 하나도 없으면 실패로 본다."""
     sections = [s for s in sections if s["sub_tasks"]]
-    leaves = [leaf for s in sections for leaf in s["sub_tasks"]]
-    if not any(leaf["task_category"] == "Code Development" for leaf in leaves):
+    if not any(leaf["task_category"] == "Code Development" for s in sections for leaf in tree_leaves(s)):
         raise ValueError("the generated rubric has no Code Development items")
-    return node(f'The core contributions of the paper "{draft.title.strip()}" have been reproduced.', sections)
+    return rubric_node(f'The core contributions of the paper "{title.strip()}" have been reproduced.', sections)
+
+
+def build_rubric(draft: RubricDraft, sources: list[str] | None = None) -> dict:
+    """LLM 초안(섹션 > 항목)을 PaperBench 루브릭 트리로 바꾼다. 리프는 sub_tasks가 빈 노드."""
+    normed = [_norm(s) for s in sources or [] if s]
+    sections = [rubric_node(s.name, [rubric_leaf(i, normed) for i in s.items if i.requirement.strip()])
+                for s in draft.sections]
+    return rubric_root(draft.title, sections)
 
 
 def make_rubric(paper_dir: Path, paper_md: str, addendum: str | None) -> RubricDraft:
@@ -166,6 +189,8 @@ def main() -> None:
     ap.add_argument("--paper-dir", required=True)
     ap.add_argument("--make-rubric", action="store_true", help="rubric.json이 없으면 논문을 읽고 만든다")
     args = ap.parse_args()
+    if RUBRIC_MODE not in ("basic", "deep"):
+        raise RuntimeError(f"RUBRIC_MODE must be basic or deep, not {RUBRIC_MODE!r}")
     paper_dir = Path(args.paper_dir)
     meta_path = paper_dir / "meta.json"
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
@@ -191,15 +216,20 @@ def main() -> None:
 
     rubric_path = paper_dir / "rubric.json"
     if args.make_rubric and not rubric_path.exists():
-        print("rubric: asking the LLM ...", flush=True)
+        print(f"rubric: asking the LLM (mode {RUBRIC_MODE}) ...", flush=True)
         addendum_path = paper_dir / "addendum.md"
         addendum = addendum_path.read_text() if addendum_path.exists() else None
-        draft = make_rubric(paper_dir, paper_md, addendum)
-        rubric = build_rubric(draft, [paper_md, addendum])
+        if RUBRIC_MODE == "deep":
+            from agent.rubric_graph import make_rubric_deep  # langgraph는 deep 모드에서만 불러온다
+
+            rubric, title = make_rubric_deep(paper_dir, paper_md, addendum)
+        else:
+            draft = make_rubric(paper_dir, paper_md, addendum)
+            rubric, title = build_rubric(draft, [paper_md, addendum]), draft.title
         write_atomic(rubric_path, json.dumps(rubric, ensure_ascii=False, indent=2))
-        leaves = [leaf for s in rubric["sub_tasks"] for leaf in s["sub_tasks"]]
+        leaves = tree_leaves(rubric)
         found = sum(1 for leaf in leaves if leaf["evidence_found"])
-        meta.update(title=draft.title.strip() or meta.get("title"), rubric_generated=True,
+        meta.update(title=title.strip() or meta.get("title"), rubric_generated=True, rubric_mode=RUBRIC_MODE,
                     evidence_found=found, evidence_total=len(leaves))
         code_dev = sum(1 for leaf in leaves if leaf["task_category"] == "Code Development")
         print(f"rubric.json: {len(rubric['sub_tasks'])} sections, {len(leaves)} items ({code_dev} Code Development), "

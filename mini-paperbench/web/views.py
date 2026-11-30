@@ -326,6 +326,18 @@ def summary(job: dict) -> str:
             "analyze": "결과 정리 중"}.get(stage, "")
 
 
+def _rubric_step_label(paper_dir: Path) -> str:
+    """deep 모드(agent/rubric_graph.py)가 남기는 prepare/status.json으로 채점 기준 설계의 세부 단계를 보여 준다."""
+    try:
+        st = json.loads((paper_dir / "prepare" / "status.json").read_text())
+    except (OSError, ValueError):
+        return "채점 기준 설계"
+    detail = {"draft": "초안 작성", "review": "전체 검토"}.get(st.get("step"))
+    if st.get("step") == "split" and st.get("sections"):
+        detail = f"영역별 세분화 {st.get('sections_done', 0)}/{st['sections']}"
+    return f"채점 기준 설계 ({detail})" if detail else "채점 기준 설계"
+
+
 def prepare_progress(job: dict) -> list[dict] | None:
     """논문 준비 단계(PDF 변환, 채점 기준 만들기)의 진행. 준비가 필요 없는 작업이면 None."""
     if not (job.get("prepare_pdf") or job.get("rubric_auto")):
@@ -335,7 +347,7 @@ def prepare_progress(job: dict) -> list[dict] | None:
     if job.get("prepare_pdf"):
         raw.append(("PDF에서 본문 뽑기", (paper_dir / "paper.md").exists()))
     if job.get("rubric_auto"):
-        raw.append(("채점 기준 설계", (paper_dir / "rubric.json").exists()))
+        raw.append((_rubric_step_label(paper_dir), (paper_dir / "rubric.json").exists()))
     out, current_given = [], False
     for label, done in raw:
         if done or job["stage"] not in ("prepare_wait", "prepare") and job["status"] != "failed":

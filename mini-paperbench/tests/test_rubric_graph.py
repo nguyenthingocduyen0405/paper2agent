@@ -1,0 +1,124 @@
+"""agent/rubric_graph.py (RUBRIC_MODE=deep): LLM 대신 정해진 답을 돌려주는 가짜로 그래프 흐름을 확인한다."""
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+
+import pytest
+
+PAPER = ("We train the ResNet-18 model using Adam with learning rate 1e-3 for 50 epochs. "
+         "Images are resized to 224 by 224 pixels and normalized with ImageNet statistics. "
+         "The loss is the cross entropy between the predicted and true labels. "
+         "We report top-1 accuracy on the CIFAR-10 test set after training.")
+
+
+def item(req: str, ev: str, cat: str = "Code Development") -> dict:
+    return {"requirement": req, "category": cat, "evidence": ev}
+
+
+DRAFT = {"title": "Test Paper", "sections": [
+    {"name": "Training", "items": [item("Train ResNet-18 with Adam", "train the ResNet-18 model using Adam"),
+                                   item("Use cross entropy loss", "The loss is the cross entropy")]},
+    {"name": "Evaluation", "items": [item("Report top-1 accuracy on CIFAR-10", "report top-1 accuracy on the CIFAR-10",
+                                          "Result Analysis")]},
+]}
+ANSWERS = {
+    "draft": DRAFT,
+    # 1회차: 첫 항목을 둘로 나눈다
+    "split_r1_s1": {"items": [
+        {"index": 1, "keep_as_is": False, "children": [
+            item("Model is ResNet-18", "train the ResNet-18 model"),
+            item("Optimizer is Adam with lr 1e-3 for 50 epochs", "using Adam with learning rate 1e-3 for 50 epochs")]},
+        {"index": 2, "keep_as_is": True, "children": []}]},
+    # 2회차: 리프 3개 중 둘째를 다시 둘로
+    "split_r2_s1": {"items": [
+        {"index": 1, "keep_as_is": True, "children": []},
+        {"index": 2, "keep_as_is": False, "children": [
+            item("Learning rate is 1e-3", "Adam with learning rate 1e-3"),
+            item("Training runs 50 epochs", "learning rate 1e-3 for 50 epochs")]},
+        {"index": 3, "keep_as_is": True, "children": []}]},
+    # 3회차: 2회차에서 새로 생긴 리프 2개만 받는다
+    "split_r3_s1": {"items": [{"index": 1, "keep_as_is": True, "children": []},
+                              {"index": 2, "keep_as_is": True, "children": []}]},
+    # 영역 2: 1회차 답이 형식에 맞지 않는다 → 이 영역은 초안 그대로 두고 멈춘다
+    "split_r1_s2": "not json",
+    "review": {"edits": [
+        {"action": "remove", "target": "1.4", "reason": "duplicate"},
+        {"action": "add", "target": "2", "reason": "missing",
+         "item": item("Resize images to 224x224", "Images are resized to 224 by 224 pixels")},
+        {"action": "fix", "target": "2.1", "reason": "category",
+         "item": item("Report top-1 accuracy on the CIFAR-10 test set", "report top-1 accuracy on the CIFAR-10 test set",
+                      "Result Analysis")},
+        {"action": "remove", "target": "9.9", "reason": "no such item"}]},
+}
+
+
+class FakeLLM:
+    calls: list[tuple[str, list[dict]]] = []
+    lock = threading.Lock()
+
+    def __init__(self, run_dir: Path):
+        self.run_dir = run_dir
+
+    def chat(self, step: str, messages: list[dict], **kwargs) -> str:
+        with self.lock:
+            self.calls.append((step, messages))
+        a = ANSWERS[step]
+        return a if isinstance(a, str) else json.dumps(a)
+
+
+def test_deep_rubric_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("langgraph")  # 에이전트 이미지에만 있다
+    from agent import rubric_graph
+
+    FakeLLM.calls = []
+    monkeypatch.setattr(rubric_graph, "LLM", FakeLLM)
+    rubric, title = rubric_graph.make_rubric_deep(tmp_path, PAPER, None)
+
+    assert title == "Test Paper"
+    steps = [s for s, _ in FakeLLM.calls]
+    assert steps[0] == "draft" and steps[-1] == "review"
+    assert sorted(steps[1:-1]) == ["split_r1_s1", "split_r1_s2", "split_r2_s1", "split_r3_s1"]
+    # 논문은 매번 system 메시지에 있고(캐시), user 메시지는 하나다
+    for _, messages in FakeLLM.calls:
+        assert [m["role"] for m in messages] == ["system", "user"]
+        assert PAPER in messages[0]["content"] and PAPER not in messages[1]["content"]
+
+    train, evaluation = rubric["sub_tasks"]
+    leaves = [x["requirements"] for x in rubric_graph.tree_leaves(train)]
+    # 리프 4개(ResNet, lr, epochs, loss) 중 4번째(loss)는 검토에서 빠졌다
+    assert leaves == ["Model is ResNet-18", "Learning rate is 1e-3", "Training runs 50 epochs"]
+    optimizer = train["sub_tasks"][0]["sub_tasks"][1]
+    assert optimizer["task_category"] is None and "paper_evidence" not in optimizer  # 나뉜 항목은 리프가 아니다
+    assert [x["requirements"] for x in evaluation["sub_tasks"]] == [
+        "Report top-1 accuracy on the CIFAR-10 test set", "Resize images to 224x224"]
+    assert all(x["evidence_found"] for x in rubric_graph.tree_leaves(rubric))
+    assert rubric["requirements"] == 'The core contributions of the paper "Test Paper" have been reproduced.'
+
+    log = json.loads((tmp_path / "prepare" / "rubric_log.json").read_text())
+    assert log["split_s1"] == {"r1": 2, "r2": 2, "r3": 0}
+    assert log["split_s2"] == {"r1": "invalid answer, stopped"}
+    assert log["review"] == {"remove": 1, "add": 1, "fix": 1, "skipped": 1}
+    assert log["leaves_before_review"] == 5 and log["leaves"] == 5
+    assert json.loads((tmp_path / "prepare" / "status.json").read_text())["step"] == "done"
+    assert (tmp_path / "prepare" / "split_r1_s2.invalid.txt").exists()
+
+    # 다시 돌리면 남긴 답을 쓰고 LLM을 다시 부르지 않는다(형식이 틀렸던 답만 다시 묻는다)
+    FakeLLM.calls = []
+    rubric_graph.make_rubric_deep(tmp_path, PAPER, None)
+    assert [s for s, _ in FakeLLM.calls] == ["split_r1_s2"]
+
+
+def test_rubric_step_label(tmp_path: Path):
+    from web.views import _rubric_step_label
+
+    assert _rubric_step_label(tmp_path) == "채점 기준 설계"  # basic 모드는 status.json이 없다
+    (tmp_path / "prepare").mkdir()
+    status = tmp_path / "prepare" / "status.json"
+    status.write_text(json.dumps({"step": "split", "sections": 6, "sections_done": 2}))
+    assert _rubric_step_label(tmp_path) == "채점 기준 설계 (영역별 세분화 2/6)"
+    status.write_text(json.dumps({"step": "review", "sections": 6, "sections_done": 6}))
+    assert _rubric_step_label(tmp_path) == "채점 기준 설계 (전체 검토)"
+    status.write_text("{broken")
+    assert _rubric_step_label(tmp_path) == "채점 기준 설계"

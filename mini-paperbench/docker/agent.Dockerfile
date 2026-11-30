@@ -8,5 +8,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir pip==25.1.1 && pip install --no-cache-dir -r requirements.txt
 # PDF → markdown (agent.prepare만 쓴다)
 RUN pip install --no-cache-dir pymupdf4llm==2.1
+# 채점 기준 자세히 만들기(agent.rubric_graph, RUBRIC_MODE=deep)만 쓴다. 다른 이미지에는 넣지 않는다
+RUN pip install --no-cache-dir langgraph==1.2.24
 COPY agent/ agent/
 CMD ["python", "-m", "agent.pipeline", "--help"]
