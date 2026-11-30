@@ -616,33 +616,48 @@ async def create_job(
                                            "채점 기준이 없으면 비워 두세요. 자동으로 만듭니다."], form, 400)
         title = Path(paper_filename).stem if is_pdf else store.paper_title(paper_dir / "paper.md")
         fp = records.fingerprint(paper)
-        paper_id = records.register_paper(fp, None if is_pdf else title, paper_filename,
-                                          "pdf" if is_pdf else "md", user["id"])
-        known = records.get_paper(paper_id)
+        file_paper_id = records.register_paper(fp, None if is_pdf else title, paper_filename,
+                                               "pdf" if is_pdf else "md", user["id"])
+        known = records.get_paper(file_paper_id)
+        # 이 파일이 내용이 같은 먼저 올라온 논문에 묶여 있으면(records.find_same_content) 그 논문으로 본다
+        paper_id = records.canonical_id(file_paper_id)
         if known is not None and known.title:
             title = known.title
         source_label = f"arXiv ({_parse_arxiv_id(arxiv_url)})" if arxiv_url else ("직접 올린 논문" + (" (PDF)" if is_pdf else ""))
         job.update(paper_dir=paper_dir.as_posix(), title=title, paper_fingerprint=fp, paper_id=paper_id,
-                   source_label=source_label)
+                   file_paper_id=file_paper_id, source_label=source_label)
         reuse = None
         if rubric is not None:
             job.update(rubric_id=records.register_rubric(paper_id, paper_dir / "rubric.json", "given", job_id),
                        rubric_origin="given")
         elif not new_rubric:
-            reuse = records.latest_rubric(paper_id)
+            reuse = records.reusable_rubric(paper_id)
+            note = (f"전에 올린 논문과 같은 파일이라 그때의 채점 기준(작업 {reuse.job_id})을 다시 씁니다. "
+                    "결과를 이전 작업과 비교할 수 있습니다.") if reuse is not None else ""
+            if reuse is None and not is_pdf:
+                # markdown은 글이 지금 있으니 바로 내용이 같은 논문을 찾는다(PDF는 글로 바꾼 뒤 orchestrator가 찾는다)
+                match = records.find_same_content(file_paper_id, texts["paper.md"])
+                if match is not None:
+                    reuse, paper_id, note = match.rubric, match.paper_id, records.same_content_note(match)
+                    job["paper_id"] = paper_id
+        if not is_pdf:
+            records.save_signature(file_paper_id, texts["paper.md"])
         if reuse is not None:
-            (paper_dir / "rubric.json").write_text(reuse.content)
-            counts = (reuse.leaves, reuse.code_dev)
-            job.update(rubric_id=reuse.id, rubric_origin=reuse.origin, rubric_from=reuse.job_id)
-            store.add_event(job, f"전에 올린 논문과 같은 파일이라 그때의 채점 기준(작업 {reuse.job_id})을 다시 씁니다. "
-                                 "결과를 이전 작업과 비교할 수 있습니다.")
-            if is_pdf and records.fetch_prepared_md(fp, reuse.job_id, paper_dir / "paper.md"):
+            counts = records.use_rubric(job, reuse, paper_dir)
+            store.add_event(job, note)
+            # PDF를 글로 바꾼 결과는 같은 파일을 바꾼 작업 것만 쓴다(내용이 같은 다른 파일의 글은 쓰지 않는다)
+            md_job = known.md_job if known is not None and known.md_job else (
+                reuse.job_id if reuse.paper_id == file_paper_id else None)
+            if is_pdf and records.fetch_prepared_md(fp, md_job, paper_dir / "paper.md"):
                 (paper_dir / "meta.json").write_text(json.dumps({"title": title}, ensure_ascii=False))
         need_md = is_pdf and not (paper_dir / "paper.md").exists()
         need_rubric = rubric is None and reuse is None
         if need_md or need_rubric:
             # 에이전트보다 먼저 논문 준비 Job이 PDF를 바꾸고 채점 기준을 만든다(orchestrator의 prepare 단계)
             job.update(stage="prepare_wait", prepare_pdf=need_md, rubric_auto=need_rubric)
+            if need_md and need_rubric and not new_rubric and records.has_content_candidates():
+                # PDF는 글로 바꾼 뒤에야 내용을 맞춰 볼 수 있다. 먼저 글로만 바꾸고, 같은 논문이 없을 때 기준을 설계한다
+                job["prepare_match"] = True
             counts = None
         records.upload_paper(job, "paper.pdf" if is_pdf else "paper.md", paper,
                              "application/pdf" if is_pdf else "text/markdown; charset=utf-8")

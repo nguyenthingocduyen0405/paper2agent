@@ -6,6 +6,8 @@
 - 자동 수정은 첫 검증에서 미충족 항목이 있을 때 한 번 한다(MAX_REPAIR_ROUNDS). 수정이나 재검증이 실패하면
   작업을 실패로 두지 않고 고치기 전 코드와 첫 검증 결과로 마친다.
 - 논문 준비는 PDF를 올렸거나 채점 기준 없이 올렸을 때만 한다(PDF → markdown, 채점 기준 자동 생성).
+  PDF이고 내용으로 맞춰 볼 논문이 있으면(prepare_match) 먼저 글로만 바꾸고, 내용이 같은 논문의 채점 기준이 있으면
+  그것을 쓰고, 없으면 두 번째 Job(이름 끝 r2)에서 설계한다(web/paper_match.py, records.find_same_content).
 - 에이전트 Job은 동시에 MAX_AGENT_JOBS개까지 돌린다.
 - 검증은 MAX_JUDGE_JOBS개 작업까지 동시에 한다. judge 워커가 작업들을 돌아가며 한 항목씩 채점하므로
   (judge/worker.py 라운드 로빈) 뒤에 들어온 작업도 바로 진행되고, 아래 '멈춤' 판정에 걸리지 않는다.
@@ -55,7 +57,8 @@ def _sfx(job: dict) -> str:
 
 
 def prepare_job(job: dict) -> str:
-    return k8s.job_name("prepare", job["id"] + _sfx(job))
+    # PDF를 글로 바꾼 뒤 채점 기준을 따로 설계하면(내용이 같은 논문을 못 찾았을 때) 두 번째 Job은 이름 끝에 r2를 붙인다
+    return k8s.job_name("prepare", job["id"] + _sfx(job) + ("r2" if job.get("prepare_round") == 2 else ""))
 
 
 def agent_job(job: dict) -> str:
@@ -162,6 +165,23 @@ def _score(job: dict) -> dict:
     return {"passed": sum(v["score"] for v in ok), "judged": len(ok), "errors": len(data["leaves"]) - len(ok)}
 
 
+def _same_content_rubric(job: dict) -> bool:
+    """PDF를 글로 바꿨다: 파일은 다르지만 내용이 같은 논문의 채점 기준이 있으면 그것을 쓴다(records.find_same_content)."""
+    paper_dir = Path(job["paper_dir"])
+    try:
+        match = records.find_same_content(job.get("file_paper_id") or job["paper_id"],
+                                          (paper_dir / "paper.md").read_text())
+    except Exception:  # 찾다가 난 오류로 작업을 멈추지 않는다: 기준을 새로 설계한다
+        log.exception("job %s: same-content lookup failed", job["id"])
+        return False
+    if match is None:
+        return False
+    records.use_rubric(job, match.rubric, paper_dir)
+    job.update(paper_id=match.paper_id, rubric_auto=False)
+    store.add_event(job, records.same_content_note(match))
+    return True
+
+
 def _finish_prepare(job: dict) -> None:
     """논문 준비가 끝났다: 제목과 검증할 항목 수를 정한다."""
     paper_dir = Path(job["paper_dir"])
@@ -221,20 +241,27 @@ def step(job: dict, busy: dict) -> None:
     if stage == "prepare_wait":
         if busy["prepare"] >= MAX_PREPARE_JOBS:
             return
-        args = ["--paper-dir", job["paper_dir"]] + (["--make-rubric"] if job.get("rubric_auto") else [])
+        # prepare_match: PDF를 글로만 바꾸고, 내용이 같은 논문의 채점 기준이 없을 때 다음 Job에서 설계한다
+        make_rubric = job.get("rubric_auto") and not job.get("prepare_match")
+        args = (["--paper-dir", job["paper_dir"]] + (["--make-rubric"] if make_rubric else [])
+                + (["--markdown-only"] if job.get("prepare_match") else []))
         k8s.create_job("prepare", prepare_job(job), args)
         busy["prepare"] += 1
         job.update(stage="prepare", prepare_started_at=time.time())
-        what = [x for x, on in (("PDF 읽기", job.get("prepare_pdf")), ("채점 기준 설계", job.get("rubric_auto"))) if on]
+        what = [x for x, on in (("PDF 읽기", job.get("prepare_pdf")), ("채점 기준 설계", make_rubric)) if on]
         store.add_event(job, f"논문 준비를 시작했습니다 ({', '.join(what)})")
 
     elif stage == "prepare":
         state, detail = k8s.job_state(prepare_job(job))
         paper_dir = Path(job["paper_dir"])
-        ready = (paper_dir / "paper.md").exists() and (paper_dir / "rubric.json").exists() \
-            and (paper_dir / "meta.json").exists()
+        ready = (paper_dir / "paper.md").exists() and (paper_dir / "meta.json").exists() \
+            and ((paper_dir / "rubric.json").exists() or bool(job.get("prepare_match")))
         if state == "succeeded" or (state == "missing" and ready):
             _save_log(job, prepare_job(job), "prepare.log")
+            if job.pop("prepare_match", False) and not _same_content_rubric(job):
+                job.update(stage="prepare_wait", prepare_pdf=False, prepare_round=2)
+                store.add_event(job, "전에 받은 논문 가운데 내용이 같은 논문이 없어 채점 기준을 새로 설계합니다")
+                return
             _finish_prepare(job)
             job.update(stage="queued", prepare_finished_at=time.time())
             records.after_prepare(job)

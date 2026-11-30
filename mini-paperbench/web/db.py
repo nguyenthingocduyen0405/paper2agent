@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 
 from sqlalchemy import (Boolean, Column, Float, ForeignKey, Index, Integer, MetaData, String, Table, Text,
-                        UniqueConstraint, create_engine, event)
+                        UniqueConstraint, create_engine, event, inspect, text)
 from sqlalchemy.engine import Connection, Engine
 
 DEFAULT_URL = "sqlite:///data/web/paperagent.db"
@@ -49,6 +49,10 @@ papers = Table(
     Column("s3_key", Text),                               # 원본 파일 위치(S3)
     Column("created_by", Integer, ForeignKey("users.id", ondelete="SET NULL")),
     Column("created_at", Float, nullable=False),
+    # 아래 셋은 나중에 더한 열이다(빈 값 허용, _add_missing_columns가 예전 DB에도 만든다)
+    Column("content_sig", Text),                          # 글 내용 서명(web/paper_match.py). 파일이 달라도 같은 논문을 찾는다
+    Column("same_as", Integer),                           # 내용이 같은 먼저 올라온 논문의 id. 채점 기준과 비교는 그 논문 것을 쓴다
+    Column("md_job", String(16)),                         # 이 PDF를 markdown으로 바꾼 작업(같은 파일이 다시 오면 그 글을 쓴다)
 )
 
 rubrics = Table(
@@ -62,6 +66,7 @@ rubrics = Table(
     Column("leaves", Integer),
     Column("code_dev", Integer),
     Column("created_at", Float, nullable=False),
+    Column("mode", String(16)),                           # 자동 설계 방법 deep | basic. 비면 given이거나 예전(basic) 기준
     UniqueConstraint("paper_id", "content_sha"),
 )
 
@@ -178,8 +183,25 @@ def engine() -> Engine:
                 eng = create_engine(u, pool_pre_ping=True, pool_size=5, max_overflow=5, pool_recycle=1800,
                                     connect_args={"connect_timeout": 5})
             md.create_all(eng)
+            _add_missing_columns(eng)
             _engine = eng
         return _engine
+
+
+def _add_missing_columns(eng: Engine) -> None:
+    """create_all은 이미 있는 테이블에 열을 더하지 않는다. 나중에 더한 열(빈 값 허용)을 예전 DB에도 만든다."""
+    insp = inspect(eng)
+    for table in md.sorted_tables:
+        have = {c["name"] for c in insp.get_columns(table.name)}
+        for col in table.columns:
+            if col.name in have:
+                continue
+            if not col.nullable:
+                raise RuntimeError(f"cannot add NOT NULL column {table.name}.{col.name} to an existing table")
+            kind = col.type.compile(dialect=eng.dialect)
+            exists = " IF NOT EXISTS" if eng.dialect.name == "postgresql" else ""  # 웹 Pod 둘이 같이 떠도 안전하게
+            with eng.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {table.name} ADD COLUMN{exists} {col.name} {kind}"))
 
 
 def reset() -> None:

@@ -1,7 +1,9 @@
 """작업이 남긴 기록을 DB와 S3에 옮긴다.
 
 DB(web/db.py)
-  papers, rubrics, rubric_items  같은 논문을 다시 올리면 채점 기준을 다시 써서 결과를 비교할 수 있게 한다
+  papers, rubrics, rubric_items  같은 논문을 다시 올리면 채점 기준을 다시 써서 결과를 비교할 수 있게 한다.
+                                 같은 파일(해시)이면 바로, 파일이 달라도 내용이 같으면(web/paper_match.py) 다시 쓴다.
+                                 자동 설계한 기준은 설계 방법(RUBRIC_MODE)이 지금과 같을 때만 다시 쓴다.
   llm_calls                      논문 준비(prepare/calls.jsonl), 코드 작성(calls.jsonl), 검증(항목마다 usage)
   item_scores                    항목별 검증 결과
 S3(web/blob.py)
@@ -14,17 +16,21 @@ import hashlib
 import io
 import json
 import logging
+import os
 import shutil
 import time
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, exists, or_, select, update
 
 from judge.rubric import load_leaves
-from web import blob, db, store
+from web import blob, db, paper_match, store
 
 log = logging.getLogger("records")
+# 논문 준비 Job(agent/prepare.py)과 같은 ConfigMap 값을 읽는다. 기본값도 agent/prepare.py와 같다
+RUBRIC_MODE = os.environ.get("RUBRIC_MODE", "basic")
 ARCHIVE_RETRY_SEC = 300
 _archive_failed_at: dict[str, float] = {}
 
@@ -57,12 +63,104 @@ def get_paper(paper_id: int):
         return conn.execute(select(db.papers).where(db.papers.c.id == paper_id)).first()
 
 
-def latest_rubric(paper_id: int):
-    """이 논문에 마지막으로 쓴 채점 기준(없으면 None)."""
-    q = (select(db.rubrics).where(db.rubrics.c.paper_id == paper_id)
-         .order_by(db.rubrics.c.created_at.desc(), db.rubrics.c.id.desc()).limit(1))
+def paper_by_fingerprint(fp: str):
     with db.engine().connect() as conn:
-        return conn.execute(q).first()
+        return conn.execute(select(db.papers).where(db.papers.c.fingerprint == fp)).first()
+
+
+def canonical_id(paper_id: int) -> int:
+    """내용이 같은 먼저 올라온 논문이 있으면 그 id(채점 기준과 비교는 그 논문 것을 쓴다). same_as는 늘 맨 처음 논문을 가리킨다."""
+    row = get_paper(paper_id)
+    return row.same_as if row is not None and row.same_as else paper_id
+
+
+def _auto_mode(mode: str | None) -> str:
+    return mode or "basic"  # mode가 생기기 전의 자동 기준은 모두 basic이었다
+
+
+def reusable_rubric(paper_id: int, mode: str | None = None, auto_only: bool = False):
+    """이 논문에 다시 쓸 수 있는 가장 최근 채점 기준(없으면 None).
+    함께 올린 기준(given)은 늘 쓴다. 자동으로 설계한 기준은 설계 방법이 지금(RUBRIC_MODE)과 같을 때만 쓴다."""
+    mode = mode or RUBRIC_MODE
+    q = (select(db.rubrics).where(db.rubrics.c.paper_id == paper_id)
+         .order_by(db.rubrics.c.created_at.desc(), db.rubrics.c.id.desc()))
+    with db.engine().connect() as conn:
+        for row in conn.execute(q):
+            if row.origin == "auto" and _auto_mode(row.mode) == mode:
+                return row
+            if row.origin != "auto" and not auto_only:
+                return row
+    return None
+
+
+def save_signature(paper_id: int, text: str) -> list[int]:
+    """논문 글의 서명을 계산해 두고(처음 한 번만) 돌려준다."""
+    sig = paper_match.signature(text)
+    row = get_paper(paper_id)
+    if row is not None and not row.content_sig:
+        set_paper(paper_id, content_sig=paper_match.dumps(sig))
+    return sig
+
+
+def _mode_filter(mode: str):
+    c = db.rubrics.c.mode
+    return or_(c == mode, c.is_(None)) if mode == "basic" else c == mode
+
+
+def has_content_candidates(mode: str | None = None) -> bool:
+    """내용으로 맞춰 볼 논문(서명과, 지금 방법으로 자동 설계한 기준이 있는 논문)이 하나라도 있는가."""
+    mode = mode or RUBRIC_MODE
+    p, r = db.papers, db.rubrics
+    q = select(exists().where(p.c.content_sig.isnot(None), p.c.same_as.is_(None), r.c.paper_id == p.c.id,
+                              r.c.origin == "auto", _mode_filter(mode)))
+    with db.engine().connect() as conn:
+        return bool(conn.execute(q).scalar())
+
+
+@dataclass
+class ContentMatch:
+    paper_id: int        # 내용이 같은 먼저 올라온 논문
+    rubric: object       # 그 논문의 채점 기준(rubrics 행)
+    similarity: float    # 글이 비슷한 정도(0~1)
+    evidence: float      # 그 기준의 근거 문장 가운데 이 글에서 찾은 비율
+
+
+def find_same_content(paper_id: int, text: str, mode: str | None = None) -> ContentMatch | None:
+    """파일은 다르지만 내용이 같은 논문을 찾는다(web/paper_match.py의 두 기준을 다 넘어야 한다).
+    찾으면 이 논문(paper_id)을 그 논문에 묶고(same_as) 돌려준다. 서명은 찾든 못 찾든 저장한다."""
+    sig = save_signature(paper_id, text)
+    with db.engine().connect() as conn:
+        rows = conn.execute(select(db.papers.c.id, db.papers.c.content_sig).where(
+            db.papers.c.content_sig.isnot(None), db.papers.c.same_as.is_(None), db.papers.c.id != paper_id)).all()
+    scored = sorted(((paper_match.similarity(sig, paper_match.loads(r.content_sig)), r.id) for r in rows), reverse=True)
+    for sim, other in scored:
+        if sim < paper_match.MIN_SIMILARITY:
+            break
+        rubric = reusable_rubric(other, mode, auto_only=True)
+        if rubric is None:
+            continue
+        quotes = paper_match.rubric_quotes(json.loads(rubric.content))
+        if len(quotes) < paper_match.MIN_QUOTES:
+            continue
+        ev = paper_match.evidence_ratio(quotes, text)
+        log.info("paper %s vs %s: similarity %.3f, evidence %.3f (%d quotes)", paper_id, other, sim, ev, len(quotes))
+        if ev >= paper_match.MIN_EVIDENCE:
+            set_paper(paper_id, same_as=other)
+            return ContentMatch(other, rubric, round(sim, 3), round(ev, 3))
+    return None
+
+
+def use_rubric(job: dict, rubric, paper_dir: Path) -> tuple[int, int]:
+    """예전 채점 기준을 이 작업에 쓴다. (전체 항목 수, 코드 구현 항목 수)"""
+    (paper_dir / "rubric.json").write_text(rubric.content)
+    job.update(rubric_id=rubric.id, rubric_origin=rubric.origin, rubric_from=rubric.job_id)
+    return rubric.leaves, rubric.code_dev
+
+
+def same_content_note(m: ContentMatch) -> str:
+    return (f"파일은 다르지만 내용이 같은 논문을 전에 받았습니다(글 유사도 {m.similarity:.2f}, 채점 기준 근거 문장 "
+            f"{m.evidence:.0%} 일치). 그때의 채점 기준(작업 {m.rubric.job_id})을 다시 씁니다. "
+            "결과를 이전 작업과 비교할 수 있습니다.")
 
 
 def _sections(root: dict) -> dict[str, str]:
@@ -81,8 +179,9 @@ def _sections(root: dict) -> dict[str, str]:
     return out
 
 
-def register_rubric(paper_id: int, rubric_path: Path, origin: str, job_id: str | None) -> int:
-    """채점 기준을 저장한다. 같은 논문에 내용이 같은 기준이 있으면 그 id를 돌려준다."""
+def register_rubric(paper_id: int, rubric_path: Path, origin: str, job_id: str | None,
+                    mode: str | None = None) -> int:
+    """채점 기준을 저장한다. 같은 논문에 내용이 같은 기준이 있으면 그 id를 돌려준다. mode: 자동 설계 방법(deep | basic)."""
     content = rubric_path.read_text()
     sha = hashlib.sha256(content.encode()).hexdigest()
     with db.engine().connect() as conn:
@@ -96,7 +195,8 @@ def register_rubric(paper_id: int, rubric_path: Path, origin: str, job_id: str |
     with db.engine().begin() as conn:
         rid = conn.execute(db.rubrics.insert().values(
             paper_id=paper_id, content_sha=sha, origin=origin, job_id=job_id, content=content,
-            leaves=len(leaves), code_dev=code_dev, created_at=time.time())).inserted_primary_key[0]
+            leaves=len(leaves), code_dev=code_dev, created_at=time.time(),
+            mode=mode if origin == "auto" else None)).inserted_primary_key[0]
         if leaves:
             conn.execute(db.rubric_items.insert(), [
                 {"rubric_id": rid, "leaf_id": leaf["id"], "position": i, "category": leaf["task_category"],
@@ -117,7 +217,7 @@ def upload_paper(job: dict, name: str, data: bytes, content_type: str) -> None:
     try:
         if not blob.exists(key):
             blob.put_bytes(data, key, content_type)
-        set_paper(job["paper_id"], s3_key=key)
+        set_paper(job.get("file_paper_id") or job["paper_id"], s3_key=key)  # 이 파일의 행(paper_id는 같은 내용의 첫 논문일 수 있다)
     except Exception:
         log.exception("job %s: paper upload to S3 failed", job["id"])
 
@@ -211,10 +311,23 @@ def after_prepare(job: dict) -> None:
 
     def rubric() -> None:
         if job.get("paper_id") and (paper_dir / "rubric.json").is_file() and not job.get("rubric_id"):
+            meta_path = paper_dir / "meta.json"
+            meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
             job["rubric_id"] = register_rubric(job["paper_id"], paper_dir / "rubric.json",
-                                               "auto" if job.get("rubric_auto") else "given", job["id"])
+                                               "auto" if job.get("rubric_auto") else "given", job["id"],
+                                               mode=meta.get("rubric_mode"))
         if job.get("paper_id") and job.get("title"):
             set_paper(job["paper_id"], title=job["title"])
+
+    def content() -> None:
+        """이 파일의 글 서명, 그리고 PDF면 그 글을 만든 작업을 남긴다(같은 파일이 다시 오면 그 글을 쓴다)."""
+        row = paper_by_fingerprint(job.get("paper_fingerprint") or "")
+        md_path = paper_dir / "paper.md"
+        if row is None or not md_path.is_file():
+            return
+        save_signature(row.id, md_path.read_text())
+        if (paper_dir / "paper.pdf").is_file() and not row.md_job:
+            set_paper(row.id, md_job=job["id"])
 
     def md() -> None:
         if blob.enabled() and job.get("paper_fingerprint") and (paper_dir / "paper.md").is_file():
@@ -223,6 +336,7 @@ def after_prepare(job: dict) -> None:
                 blob.put_file(paper_dir / "paper.md", key, "text/markdown; charset=utf-8")
 
     _safe(rubric, "rubric record", job)
+    _safe(content, "paper content record", job)
     _safe(lambda: ingest_calls(job, "prepare", paper_dir / "prepare" / "calls.jsonl"), "prepare calls", job)
     _safe(md, "paper.md upload", job)
 

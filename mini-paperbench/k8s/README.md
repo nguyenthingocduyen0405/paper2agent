@@ -84,6 +84,10 @@ ssh -i <키> -L 8080:localhost:30080 ubuntu@<VM 주소>     # 내 컴퓨터에�
 
 - 새 작업: 사용자는 논문(PDF 또는 `paper.md`)만 올린다. 채점 기준은 PaperAgent가 논문을 읽고 설계한다. 예제 논문(PaperBench 저자 기준)은 실험용 설정에서 고른다. `rubric_file`, `addendum_file`은 화면에 없고 API로 시험할 때만 쓴다.
 - PDF를 올렸거나 `rubric.json`이 없으면 먼저 논문 준비 Job(`k8s/jobs/prepare.yaml`, `python -m agent.prepare`)이 돈다. PDF는 pymupdf4llm으로 markdown으로 바꾸고, 채점 기준은 LLM이 논문을 읽고 PaperBench 형식으로 만든다. 방법은 ConfigMap `llm-config`의 `RUBRIC_MODE`가 정한다: `deep`(기본, `agent/rubric_graph.py`, LangGraph로 초안 → 영역별 세분화 최대 3번 → 전체 검토, 호출 약 20회) 또는 `basic`(호출 1회, 20~40개).
+- 같은 논문을 다시 올리면 전에 설계한 채점 기준을 다시 쓴다(결과를 비교할 수 있다). 같은 파일이면 바로 쓰고, 파일이 달라도
+  (다시 받은 PDF, 학회 PDF와 arXiv PDF) 내용이 같은 판이거나 조금 고친 판이면 쓴다(`web/paper_match.py`: 글 서명 유사도 0.6
+  이상 + 그 기준의 근거 문장 85% 이상이 이 글에 그대로 있음). 많이 고친 판, markdown과 PDF처럼 형식이 다른 파일은 대개 새로 설계한다. 자동 설계한 기준은 설계 방법(`RUBRIC_MODE`)이 지금과 같을 때만 다시 쓴다. PDF는 글로 바꾼 뒤에야 맞춰 볼 수 있어서,
+  맞춰 볼 논문이 있으면 논문 준비 Job을 두 번(글로 바꾸기 → 없을 때만 채점 기준 설계) 돌린다.
 - 웹이 Job을 차례로 만든다: 논문 준비(필요할 때), 에이전트(P1~P5), 작업 생성, 워커 배정(`RUN_ID`), 집계.
 - 에이전트는 코드를 실행하지 않으므로 Code Development 항목만 검증한다.
 - 작업 기록은 `/data/web/jobs/<id>/job.json`, 검증 결과는 `/data/results/<id>.json`에 있다.

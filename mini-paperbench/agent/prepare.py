@@ -9,7 +9,9 @@
   meta.json    {"title": ..., "rubric_generated": true/false}
   prepare/calls.jsonl  LLM 호출 기록
 
-사용: python -m agent.prepare --paper-dir data/web/jobs/<id>/paper [--make-rubric]
+사용: python -m agent.prepare --paper-dir data/web/jobs/<id>/paper [--make-rubric | --markdown-only]
+  --markdown-only  PDF를 글로 바꾸기만 한다. 웹이 그 글로 내용이 같은 논문을 찾아보고(web/paper_match.py),
+                   없을 때만 --make-rubric으로 다시 부른다.
 """
 from __future__ import annotations
 
@@ -188,6 +190,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--paper-dir", required=True)
     ap.add_argument("--make-rubric", action="store_true", help="rubric.json이 없으면 논문을 읽고 만든다")
+    ap.add_argument("--markdown-only", action="store_true",
+                    help="PDF를 markdown으로 바꾸기만 한다. 채점 기준은 웹이 내용이 같은 논문을 찾아본 뒤 정한다")
     args = ap.parse_args()
     if RUBRIC_MODE not in ("basic", "deep"):
         raise RuntimeError(f"RUBRIC_MODE must be basic or deep, not {RUBRIC_MODE!r}")
@@ -215,6 +219,10 @@ def main() -> None:
         meta["title"] = first_heading(paper_md)
 
     rubric_path = paper_dir / "rubric.json"
+    if args.markdown_only:
+        write_atomic(meta_path, json.dumps(meta, ensure_ascii=False))
+        print(f"title: {meta.get('title')} (markdown only)", flush=True)
+        return
     if args.make_rubric and not rubric_path.exists():
         print(f"rubric: asking the LLM (mode {RUBRIC_MODE}) ...", flush=True)
         addendum_path = paper_dir / "addendum.md"
