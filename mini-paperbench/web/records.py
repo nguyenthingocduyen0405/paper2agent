@@ -84,15 +84,28 @@ def _auto_mode(mode: str | None) -> str:
     return mode or "basic"  # mode가 생기기 전의 자동 기준은 모두 basic이었다
 
 
-def reusable_rubric(paper_id: int, mode: str | None = None, auto_only: bool = False):
+def scope_sha(text: str | None) -> str | None:
+    """재현 범위(addendum) 글의 해시. agent/prepare.py의 scope_sha와 같아야 한다(기준에 남긴 값과 비교한다)."""
+    return hashlib.sha256(text.strip().encode()).hexdigest() if text and text.strip() else None
+
+
+def _rubric_scope(content: str) -> str | None:
+    try:
+        return json.loads(content).get("addendum_sha")
+    except (ValueError, AttributeError):
+        return None
+
+
+def reusable_rubric(paper_id: int, mode: str | None = None, auto_only: bool = False, scope: str | None = None):
     """이 논문에 다시 쓸 수 있는 가장 최근 채점 기준(없으면 None).
-    함께 올린 기준(given)은 늘 쓴다. 자동으로 설계한 기준은 설계 방법이 지금(RUBRIC_MODE)과 같을 때만 쓴다."""
+    함께 올린 기준(given)은 늘 쓴다. 자동으로 설계한 기준은 설계 방법이 지금(RUBRIC_MODE)과 같고, 만들 때 쓴 재현
+    범위(addendum, scope = scope_sha)도 같을 때만 쓴다(범위가 다르면 평가할 항목이 다르다)."""
     mode = mode or RUBRIC_MODE
     q = (select(db.rubrics).where(db.rubrics.c.paper_id == paper_id)
          .order_by(db.rubrics.c.created_at.desc(), db.rubrics.c.id.desc()))
     with db.engine().connect() as conn:
         for row in conn.execute(q):
-            if row.origin == "auto" and _auto_mode(row.mode) == mode:
+            if row.origin == "auto" and _auto_mode(row.mode) == mode and _rubric_scope(row.content) == scope:
                 return row
             if row.origin != "auto" and not auto_only:
                 return row
@@ -131,7 +144,7 @@ class ContentMatch:
     evidence: float      # 그 기준의 근거 문장 가운데 이 글에서 찾은 비율
 
 
-def find_same_content(paper_id: int, text: str, mode: str | None = None) -> ContentMatch | None:
+def find_same_content(paper_id: int, text: str, mode: str | None = None, scope: str | None = None) -> ContentMatch | None:
     """파일은 다르지만 내용이 같은 논문을 찾는다(web/paper_match.py의 두 기준을 다 넘어야 한다).
     찾으면 이 논문(paper_id)을 그 논문에 묶고(same_as) 돌려준다. 서명은 찾든 못 찾든 저장한다."""
     sig = save_signature(paper_id, text)
@@ -142,7 +155,7 @@ def find_same_content(paper_id: int, text: str, mode: str | None = None) -> Cont
     for sim, other in scored:
         if sim < paper_match.MIN_SIMILARITY:
             break
-        rubric = reusable_rubric(other, mode, auto_only=True)
+        rubric = reusable_rubric(other, mode, auto_only=True, scope=scope)
         if rubric is None:
             continue
         quotes = paper_match.rubric_quotes(json.loads(rubric.content))

@@ -403,7 +403,10 @@ def rubric_view(job: dict) -> dict | None:
             "evidence": {"total": len(with_ev), "found": sum(1 for i in with_ev if i["evidence"]["found"])}
             if with_ev else None,
             "auto": bool(job.get("rubric_auto")) or job.get("rubric_origin") == "auto",
-            "reused_from": job.get("rubric_from") if not job.get("rubric_auto") else None}
+            "reused_from": job.get("rubric_from") if not job.get("rubric_auto") else None,
+            # 채점 기준을 만들 때 평가에서 뺀 부분(공개 자원으로 할 수 없는 실험)과 사용자가 적은 재현 범위
+            "out_of_scope": [x for x in root.get("out_of_scope") or [] if isinstance(x, dict) and x.get("part")],
+            "scope_text": job.get("scope_text")}
 
 
 def live_context(job: dict) -> dict:
@@ -797,6 +800,13 @@ def report_md(job: dict) -> str | None:
     L += [f"| {a['n']}. {_cell(_short(a['name']))} | {a['total']} | " + " | ".join(str(a["kinds"].get(k, 0)) for k in kinds) + " |"
           for a in areas]
     L += ["", f"이 가운데 {target} {len(rows)}개를 자동 검증했습니다{limited}. 전체 기준은 PAPERAGENT_RUBRIC.json에 있습니다.", ""]
+    if rub and rub.get("scope_text"):
+        L += ["작업을 만들 때 적은 재현 범위를 따랐습니다:", "", "> " + rub["scope_text"].replace("\n", "\n> "), ""]
+    if rub and rub.get("out_of_scope"):
+        L += ["공개 자원으로 재현할 수 없다고 보고 평가에서 뺀 부분입니다. 점수는 이 부분을 빼고 계산했습니다.", "",
+              "| 뺀 부분 | 이유 |", "|---|---|"]
+        L += [f"| {_cell(x['part'])} | {_cell(x.get('reason', ''))} |" for x in rub["out_of_scope"]]
+        L.append("")
 
     # 3. 방법
     L += ["## 3. 방법", "", "### 3.1 코드 작성", ""]

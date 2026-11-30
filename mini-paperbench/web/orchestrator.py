@@ -169,8 +169,9 @@ def _same_content_rubric(job: dict) -> bool:
     """PDF를 글로 바꿨다: 파일은 다르지만 내용이 같은 논문의 채점 기준이 있으면 그것을 쓴다(records.find_same_content)."""
     paper_dir = Path(job["paper_dir"])
     try:
-        match = records.find_same_content(job.get("file_paper_id") or job["paper_id"],
-                                          (paper_dir / "paper.md").read_text())
+        add = paper_dir / "addendum.md"
+        match = records.find_same_content(job.get("file_paper_id") or job["paper_id"], (paper_dir / "paper.md").read_text(),
+                                          scope=records.scope_sha(add.read_text() if add.is_file() else None))
     except Exception:  # 찾다가 난 오류로 작업을 멈추지 않는다: 기준을 새로 설계한다
         log.exception("job %s: same-content lookup failed", job["id"])
         return False

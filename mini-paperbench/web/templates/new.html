@@ -28,6 +28,13 @@
       <p class="hint">파일을 직접 올리지 않고 arXiv 논문 번호나 링크만 넣으면 PDF를 자동으로 가져옵니다.</p>
     </div>
 
+    <div class="field mt">
+      <label class="title" for="scope_text">재현 범위 (선택)</label>
+      <textarea name="scope_text" id="scope_text" rows="3" maxlength="5000" placeholder="예: LLaMA 실험과 사람 평가는 빼고, 표 3과 표 5의 실험만 재현">{{ form.scope_text or '' }}</textarea>
+      <p class="hint">재현할 부분이나 뺄 부분을 적으면 채점 기준, 코드 작성, 검증이 모두 그 범위를 따릅니다.
+        비워 두면 PaperAgent가 공개 자원으로 할 수 없는 부분(허가가 필요한 모델, 사람 평가, GPU 한 대를 크게 넘는 계산)만 빼고 나머지를 모두 평가합니다.</p>
+    </div>
+
     {% if quota %}
     <p class="hint">오늘 {{ quota.used }}개를 만들었습니다. {{ quota.left }}개를 더 만들 수 있습니다(하루 {{ quota.limit }}개).</p>
     {% endif %}

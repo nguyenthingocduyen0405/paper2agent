@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -71,6 +72,11 @@ the experiments: loading each dataset and its splits, setting up each environmen
 implementing each evaluation metric (for example "The FID metric is implemented"), and implementing every baseline the paper
 compares against (say where its code comes from if the paper gives it).
 Do not write items about the writing, related work, or anything the paper (or the addendum, if given) puts out of scope.
+Also leave out what a reproduction cannot do with public resources, and list each such part in "out_of_scope" with a short
+reason: experiments that need model weights or data whose access requires permission (for example the original LLaMA weights),
+human studies or human preference evaluations, and runs whose compute is far beyond a single GPU (for example pretraining a
+large model from scratch). Open models and models reachable through a public paid API are in scope. If an addendum is given,
+follow its scope instead. When unsure, keep the part in the rubric.
 
 For every item also give "evidence": the passage of the paper (or the addendum) that the requirement comes from,
 copied word for word, about 5 to 40 words, so that a reader can find it in the paper. Do not paraphrase, translate, or join passages
@@ -99,9 +105,20 @@ class Section(BaseModel):
     items: list[Item]
 
 
+class OutOfScope(BaseModel):
+    part: str = Field(description="The experiment or result of the paper that is left out of the rubric")
+    reason: str = Field(description="Why a reproduction cannot do it with public resources")
+
+
 class RubricDraft(BaseModel):
     title: str
     sections: list[Section]
+    out_of_scope: list[OutOfScope] = Field([], description="Parts of the paper left out of the rubric, with the reason")
+
+
+def scope_sha(addendum: str | None) -> str | None:
+    """재현 범위(addendum) 글의 해시. 같은 논문이라도 범위가 다르면 채점 기준을 다시 쓰지 않으려고 기준에 남긴다."""
+    return hashlib.sha256(addendum.strip().encode()).hexdigest() if addendum and addendum.strip() else None
 
 
 def pdf_to_markdown(pdf: Path) -> str:
@@ -258,11 +275,15 @@ def main() -> None:
         else:
             draft = make_rubric(paper_dir, paper_md, addendum)
             rubric, title = build_rubric(draft, [paper_md, addendum]), draft.title
+            rubric["out_of_scope"] = [x.model_dump() for x in draft.out_of_scope]
+        # PaperBench 형식에 없는 키: 평가에서 뺀 부분과 이 기준을 만들 때 쓴 재현 범위(웹이 보여 주고, 다시 쓸지 정한다)
+        rubric.setdefault("out_of_scope", [])
+        rubric["addendum_sha"] = scope_sha(addendum)
         write_atomic(rubric_path, json.dumps(rubric, ensure_ascii=False, indent=2))
         leaves = tree_leaves(rubric)
         found = sum(1 for leaf in leaves if leaf["evidence_found"])
         meta.update(title=title.strip() or meta.get("title"), rubric_generated=True, rubric_mode=RUBRIC_MODE,
-                    evidence_found=found, evidence_total=len(leaves))
+                    evidence_found=found, evidence_total=len(leaves), out_of_scope=len(rubric["out_of_scope"]))
         code_dev = sum(1 for leaf in leaves if leaf["task_category"] == "Code Development")
         print(f"rubric.json: {len(rubric['sub_tasks'])} sections, {len(leaves)} items ({code_dev} Code Development), "
               f"evidence found in the paper for {found}/{len(leaves)}", flush=True)

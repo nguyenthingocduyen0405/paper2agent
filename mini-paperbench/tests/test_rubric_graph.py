@@ -23,7 +23,7 @@ DRAFT = {"title": "Test Paper", "sections": [
     {"name": "Evaluation", "items": [item("Report top-1 accuracy on CIFAR-10", "report top-1 accuracy on the CIFAR-10",
                                           "Result Analysis")]},
     {"name": "Data", "items": [item("Normalize images with ImageNet statistics", "normalized with ImageNet statistics")]},
-]}
+], "out_of_scope": [{"part": "Results with LLaMA-65B", "reason": "weights need permission"}]}
 ANSWERS = {
     "draft": DRAFT,
     # 1회차: 첫 항목을 둘로 나눈다
@@ -103,6 +103,8 @@ def test_deep_rubric_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert [x["requirements"] for x in data["sub_tasks"]] == ["Normalize images with ImageNet statistics"]
     assert all(x["evidence_found"] for x in rubric_graph.tree_leaves(rubric))
     assert rubric["requirements"] == 'The core contributions of the paper "Test Paper" have been reproduced.'
+    # 초안이 평가에서 뺀 부분은 기준 루트에 남는다(웹이 보여 준다)
+    assert rubric["out_of_scope"] == [{"part": "Results with LLaMA-65B", "reason": "weights need permission"}]
 
     log = json.loads((tmp_path / "prepare" / "rubric_log.json").read_text())
     assert log["split_s1"] == {"r1": 2, "r2": 2, "r3": 0}

@@ -26,6 +26,15 @@
       코드 구현 항목은 자동으로 검증하고, 실행과 결과 확인 항목은 코드를 실행한 뒤 직접 확인할 항목으로 보고서에 적습니다.
       {% if rubric.evidence %}항목마다 그 기준이 나온 논문 문장을 달았고, {{ rubric.evidence.total }}개 중 {{ rubric.evidence.found }}개는 논문 원문에서 같은 문장을 찾아 확인했습니다.{% endif %}
     </p>
+    {% if rubric.scope_text %}
+    <p class="small"><strong>재현 범위(작업을 만들 때 적은 것):</strong> {{ rubric.scope_text }}</p>
+    {% endif %}
+    {% if rubric.out_of_scope %}
+    <div class="small">
+      <strong>평가에서 뺀 부분</strong> <span class="muted">공개 자원으로 재현할 수 없다고 보고 채점 기준에 넣지 않았습니다. 점수는 이 부분을 빼고 계산했습니다.</span>
+      <ul>{% for x in rubric.out_of_scope %}<li>{{ x.part }}{% if x.reason %} <span class="muted">({{ x.reason }})</span>{% endif %}</li>{% endfor %}</ul>
+    </div>
+    {% endif %}
     {% for s in rubric.sections %}
     <div class="rubric-sec">
       {% if s.name %}<h3>{{ loop.index }}. {{ s.name }}</h3>{% endif %}

@@ -38,15 +38,15 @@ from langgraph.types import Send
 from pydantic import BaseModel, Field
 
 from agent.llm import LLM
-from agent.prepare import (COUNT_RULE_FREE, INSTRUCTION_TEMPLATE, SYSTEM, Item, Section, _norm, draft_problem,
-                           rubric_leaf, rubric_node, rubric_root, tree_leaves, write_atomic)
+from agent.prepare import (COUNT_RULE_FREE, INSTRUCTION_TEMPLATE, SYSTEM, Item, OutOfScope, Section, _norm,
+                           draft_problem, rubric_leaf, rubric_node, rubric_root, tree_leaves, write_atomic)
 
 MAX_ROUNDS = 3
 # 동시에 세분화하는 영역 수. claude-bridge는 동시 8개 중 judge 워커 6개 몫 말고 2개를 남겨 둔다(k8s/25-claude-bridge.yaml)
 PARALLEL = int(os.environ.get("RUBRIC_PARALLEL", "2"))
 
 DRAFT = (INSTRUCTION_TEMPLATE.format(count_rule=COUNT_RULE_FREE)
-         + '\nPut the answer in "title" and "sections"; leave "items" and "edits" empty.')
+         + '\nPut the answer in "title", "sections" and "out_of_scope"; leave "items" and "edits" empty.')
 
 SPLIT = """Below is one section of the grading rubric for reproducing this paper. Its items are numbered.
 
@@ -74,7 +74,7 @@ Rules for children:
 - Each child needs its own "evidence": the passage of the paper it comes from, copied word for word, about 5 to 40 words.
   Do not paraphrase, translate, or join passages from different places.
 Return exactly one entry per item, in order, with the item's number as "index".
-Put the answer in "items"; leave "title", "sections" and "edits" empty."""
+Put the answer in "items"; leave "title", "sections", "out_of_scope" and "edits" empty."""
 
 REVIEW = """Below is the complete grading rubric written for reproducing this paper. Items are numbered section.item.
 
@@ -100,7 +100,7 @@ Check this rubric against the paper as a careful expert grader would, and list t
 Do not rewrite items that are already correct, and do not split items. Every new or corrected item needs its own
 "evidence": the passage of the paper it comes from, copied word for word, about 5 to 40 words.
 Give a short reason for every edit. Return an empty list if nothing needs changing.
-Put the answer in "edits"; leave "title", "sections" and "items" empty."""
+Put the answer in "edits"; leave "title", "sections", "out_of_scope" and "items" empty."""
 
 
 class Split(BaseModel):
@@ -122,6 +122,7 @@ class Answer(BaseModel):
     sections: list[Section] = Field([], description="Draft only: the rubric sections")
     items: list[Split] = Field([], description="Split only: one entry per numbered item")
     edits: list[Edit] = Field([], description="Review only: the edits")
+    out_of_scope: list[OutOfScope] = Field([], description="Draft only: parts of the paper left out of the rubric")
 
 
 ANSWER_FORMAT = {"type": "json_schema", "json_schema": {"name": "answer", "schema": Answer.model_json_schema()}}
@@ -136,6 +137,7 @@ class RubricState(TypedDict, total=False):
     drafts: list[dict]                                         # 초안의 영역 노드 (나누기 전)
     sections: Annotated[list[tuple[int, dict]], operator.add]  # 세분화를 마친 영역 (순번, 노드). 병렬 가지가 각자 더한다
     reviewed: list[dict]                                       # 검토를 마친 영역 노드
+    out_of_scope: list[dict]                                   # 초안이 평가에서 뺀 부분 {part, reason}
     log: Annotated[dict, _merge]
     rubric: dict
 
@@ -231,8 +233,9 @@ class RubricGraph:
         if not secs:
             raise ValueError("the rubric draft has no items")
         self.status(step="split", sections=len(secs), sections_done=0)
-        return {"title": d.title, "drafts": secs,
-                "log": {"draft_items": sum(len(s["sub_tasks"]) for s in secs), "sections": len(secs)}}
+        return {"title": d.title, "drafts": secs, "out_of_scope": [x.model_dump() for x in d.out_of_scope],
+                "log": {"draft_items": sum(len(s["sub_tasks"]) for s in secs), "sections": len(secs),
+                        "out_of_scope": len(d.out_of_scope)}}
 
     def fan_out(self, state: RubricState) -> list[Send]:
         return [Send("deepen_section", {"index": i, "section": s}) for i, s in enumerate(state["drafts"], 1)]
@@ -294,6 +297,7 @@ class RubricGraph:
         for s in state["reviewed"]:
             collapse_single(s)
         root = rubric_root(state["title"], state["reviewed"])
+        root["out_of_scope"] = state.get("out_of_scope") or []
         self.status(step="done")
         return {"rubric": root, "log": {"leaves": len(tree_leaves(root))}}
 

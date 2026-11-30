@@ -177,6 +177,23 @@ def test_linking_never_leaves_a_chain(temp_db, tmp_path, monkeypatch):
     assert records.canonical_id(pf) in (pf, ps)
 
 
+def test_rubrics_are_reused_only_for_the_same_scope(temp_db, tmp_path, monkeypatch):
+    """재현 범위(addendum)를 적고 만든 기준은 같은 범위일 때만, 범위 없이 만든 기준은 범위가 없을 때만 다시 쓴다."""
+    from agent import prepare
+    from web import records
+
+    monkeypatch.setattr(records, "RUBRIC_MODE", "deep")
+    assert records.scope_sha(" Only Table 3. \n") == prepare.scope_sha("Only Table 3.") is not None
+    assert records.scope_sha("  ") is None and prepare.scope_sha(None) is None
+    pid = records.register_paper("fp-s", None, "s.md", "md", None)
+    f = tmp_path / "scoped.json"
+    f.write_text(json.dumps({**rubric_from(paper_text(1)), "addendum_sha": records.scope_sha("Only Table 3.")}))
+    records.register_rubric(pid, f, "auto", "jscoped", mode="deep")
+    assert records.reusable_rubric(pid) is None
+    assert records.reusable_rubric(pid, scope=records.scope_sha("Only Table 3.")).job_id == "jscoped"
+    assert records.reusable_rubric(pid, scope=records.scope_sha("Only Table 5.")) is None
+
+
 def test_rubrics_are_reused_only_for_the_same_design_mode(temp_db, tmp_path, monkeypatch):
     from web import records
 
@@ -271,10 +288,18 @@ def test_upload_of_the_same_content_reuses_the_rubric_and_title(temp_db, tmp_pat
                             follow_redirects=False)
             assert r.status_code == 303, r.text[:500]
             ids.append(r.headers["location"].rsplit("/", 1)[1])
+        # 재현 범위를 적으면 범위 없이 만든 기준을 다시 쓰지 않고, 그 범위를 addendum으로 써서 새로 설계한다
+        r = client.post("/jobs", files={"paper_file": ("v2.md", md, "text/markdown")},
+                        data={"scope_text": "Only reproduce Table 3."}, headers=h, follow_redirects=False)
+        assert r.status_code == 303, r.text[:500]
+        scoped = store.load(r.headers["location"].rsplit("/", 1)[1])
     jobs = [store.load(i) for i in ids]
     for job in jobs:
         assert job["paper_id"] == pa and job["rubric_from"] == "ja" and job["stage"] == "queued"
         assert job["title"] == "The Original Title"
+    assert scoped["stage"] == "prepare_wait" and scoped["rubric_auto"] and "rubric_from" not in scoped
+    assert scoped["scope_text"] == "Only reproduce Table 3."
+    assert (Path(scoped["paper_dir"]) / "addendum.md").read_text() == "Only reproduce Table 3."
     assert "내용이 같은 논문" in jobs[0]["events"][0]["text"] and "같은 파일" in jobs[1]["events"][0]["text"]
 
 

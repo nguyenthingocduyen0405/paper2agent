@@ -43,6 +43,7 @@ def _secure_cookie(request: Request) -> bool:
     return COOKIE_SECURE or request.headers.get("x-forwarded-proto", "").split(",")[0].strip() == "https"         or '"scheme":"https"' in request.headers.get("cf-visitor", "").replace(" ", "")
 MAX_UPLOAD = 20 * 1024 * 1024
 MIN_PAPER_CHARS = 2000  # agent/prepare.py와 같은 값: 이보다 짧은 글은 논문 본문으로 보지 않는다
+MAX_SCOPE_CHARS = 5000  # 화면에서 적는 재현 범위(addendum으로 쓴다)의 최대 길이
 TEXT_EXT = (".md", ".markdown", ".txt")
 MAX_VIEW = 1024 * 1024
 HERE = Path(__file__).resolve().parent
@@ -525,6 +526,7 @@ async def create_job(
     mock: str = Form(""),
     skip_submission: str = Form(""),
     new_rubric: str = Form(""),
+    scope_text: str = Form(""),
 ):
     # 사용자는 논문 파일 또는 arXiv 링크/ID를 올린다. 예제 논문(실험용 설정)을 고르면 그것을 쓴다.
     # rubric_file, addendum_file은 화면에는 없고 API로 시험할 때만 쓴다(없으면 채점 기준을 자동으로 설계한다).
@@ -533,12 +535,17 @@ async def create_job(
     admin = user["role"] == "admin"
     arxiv_url = arxiv_url.strip()
     source = "library" if library_key else "upload"
+    scope_text = scope_text.strip()
     form = {"library_key": library_key, "arxiv_url": arxiv_url, "limit": limit, "mock": mock,
-            "skip_submission": skip_submission, "new_rubric": new_rubric}
+            "skip_submission": skip_submission, "new_rubric": new_rubric, "scope_text": scope_text}
     errors = []
     if not admin and (library_key or limit.strip() or mock or skip_submission or new_rubric):
         errors.append("실험용 설정은 관리자만 쓸 수 있습니다.")
     limit = limit.strip()
+    if len(scope_text) > MAX_SCOPE_CHARS:
+        errors.append(f"재현 범위는 {MAX_SCOPE_CHARS:,}자까지 적을 수 있습니다.")
+    if scope_text and library_key:
+        errors.append("예제 논문에는 재현 범위를 따로 적을 수 없습니다(예제마다 정해진 범위가 있습니다).")
     if limit and (not limit.isdigit() or int(limit) < 1):
         errors.append("검증 항목 수는 1 이상의 숫자로 적어 주세요.")
     if skip_submission and skip_submission not in {s["dir"] for s in store.submissions()}:
@@ -590,6 +597,9 @@ async def create_job(
             try:
                 texts = {"paper.md": None if is_pdf else paper.decode("utf-8-sig"),
                          "addendum.md": addendum.decode("utf-8-sig") if addendum else None}
+                # 화면에서 적은 재현 범위는 addendum(PaperBench와 같은 뜻)으로 쓴다: 채점 기준, 코드 작성, 검증이 모두 따른다
+                if scope_text:
+                    texts["addendum.md"] = "\n\n".join(x for x in (texts["addendum.md"], scope_text) if x)
             except UnicodeDecodeError:
                 errors.append("논문(.md)과 추가 설명 파일을 UTF-8 텍스트로 읽을 수 없습니다.")
             if texts.get("paper.md") is not None and len(texts["paper.md"].strip()) < MIN_PAPER_CHARS:
@@ -630,17 +640,20 @@ async def create_job(
         source_label = f"arXiv ({_parse_arxiv_id(arxiv_url)})" if arxiv_url else ("직접 올린 논문" + (" (PDF)" if is_pdf else ""))
         job.update(paper_dir=paper_dir.as_posix(), title=title, paper_fingerprint=fp, paper_id=paper_id,
                    file_paper_id=file_paper_id, source_label=source_label)
+        if scope_text:
+            job["scope_text"] = scope_text
+        scope = records.scope_sha(texts["addendum.md"])
         reuse = None
         if rubric is not None:
             job.update(rubric_id=records.register_rubric(paper_id, paper_dir / "rubric.json", "given", job_id),
                        rubric_origin="given")
         elif not new_rubric:
-            reuse = records.reusable_rubric(paper_id)
+            reuse = records.reusable_rubric(paper_id, scope=scope)
             note = (f"전에 올린 논문과 같은 파일이라 그때의 채점 기준(작업 {reuse.job_id})을 다시 씁니다. "
                     "결과를 이전 작업과 비교할 수 있습니다.") if reuse is not None else ""
             if reuse is None and not is_pdf:
                 # markdown은 글이 지금 있으니 바로 내용이 같은 논문을 찾는다(PDF는 글로 바꾼 뒤 orchestrator가 찾는다)
-                match = records.find_same_content(file_paper_id, texts["paper.md"])
+                match = records.find_same_content(file_paper_id, texts["paper.md"], scope=scope)
                 if match is not None:
                     reuse, paper_id, note = match.rubric, match.paper_id, records.same_content_note(match)
                     job["paper_id"] = paper_id
