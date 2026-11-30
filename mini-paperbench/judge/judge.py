@@ -4,7 +4,10 @@
 원본과 다른 점:
 - 파일 순위 매기기 호출 없이 제출물의 관련 파일 전체를 넣는다(제출물이 작음).
 - 점수 파싱용 두 번째 호출 대신 JSON 스키마(structured output)로 한 번에 받고, 파싱 실패 시 재요청한다.
-- 메시지 순서는 논문 → 추가 설명 → 제출물 → 리프 기준. 앞부분이 리프마다 같아서 캐시 할인을 받는다.
+- 메시지는 둘이다. system: 지시 → 논문 → 추가 설명 → 제출물(→ reproduce.log). user: 리프 기준 → 채점 지시.
+  system은 한 run의 같은 종류 리프끼리 글자 하나까지 같아서 프롬프트 캐시에서 읽는다(리프마다 바뀌는 것은 user뿐).
+  claude-bridge는 user 메시지를 캐시하지 않고, 답 형식(JSON 스키마)이 바뀌어도 캐시를 못 읽는다. 스키마는 늘 JudgeOutput이다.
+  같은 run의 첫 리프를 하나 먼저 채점해서 캐시를 채우는 일은 워커가 한다(judge/worker.py).
 """
 import json
 import os
@@ -127,26 +130,30 @@ def read_submission(submission_dir: Path, task_category: str) -> str:
     return "\n\n".join(parts)
 
 
-def build_messages(paper_md: str, addendum: str, submission_dir: Path, leaf: dict, *, quick: bool = False) -> list[dict]:
-    category = leaf["task_category"]
+def build_context(paper_md: str, addendum: str, submission_dir: Path, category: str) -> str:
+    """system 메시지: 리프마다 같은 부분(지시, 논문, 추가 설명, 제출물). 같은 run·같은 종류의 리프는 결과가 똑같아야 한다."""
     sub = Path(submission_dir)
     reproduce_sh = (sub / "reproduce.sh").read_text() if (sub / "reproduce.sh").exists() else "(Does not exist)"
-    reproduce_log = (sub / "reproduce.log").read_text() if (sub / "reproduce.log").exists() else "(Does not exist)"
-
     files_label = (
         "Here are the most relevant docs and the files touched (i.e. modified or created) during the reproduce.sh execution, concatenated:"
         if category == "Result Analysis"
         else "Here are the most relevant files included in the submission attempt, concatenated:"
     )
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"The paper is below:\n{paper_md}"},
-        {"role": "user", "content": f"If included with the paper, you will now be shown an addendum which provides clarification for the paper and how to evaluate its reproduction:\n<addendum>\n{addendum or '(NO ADDENDUM GIVEN)'}\n</addendum>"},
-        {"role": "user", "content": f"{files_label}\n<files>\n{read_submission(sub, category)}\n</files>"},
-        {"role": "user", "content": f"Here is the `reproduce.sh` provided in the submission, if any:\n<reproduce.sh>\n{reproduce_sh}\n</reproduce.sh>"},
+    parts = [
+        SYSTEM_PROMPT,
+        f"The paper is below:\n{paper_md}",
+        f"If included with the paper, you will now be shown an addendum which provides clarification for the paper and how to evaluate its reproduction:\n<addendum>\n{addendum or '(NO ADDENDUM GIVEN)'}\n</addendum>",
+        f"{files_label}\n<files>\n{read_submission(sub, category)}\n</files>",
+        f"Here is the `reproduce.sh` provided in the submission, if any:\n<reproduce.sh>\n{reproduce_sh}\n</reproduce.sh>",
     ]
     if category != "Code Development":
-        messages.append({"role": "user", "content": f"Here is the `reproduce.log` provided in the submission, if any:\n<reproduce.log>\n{reproduce_log}\n</reproduce.log>"})
+        reproduce_log = (sub / "reproduce.log").read_text() if (sub / "reproduce.log").exists() else "(Does not exist)"
+        parts.append(f"Here is the `reproduce.log` provided in the submission, if any:\n<reproduce.log>\n{reproduce_log}\n</reproduce.log>")
+    return "\n\n".join(parts)
+
+
+def build_messages(paper_md: str, addendum: str, submission_dir: Path, leaf: dict, *, quick: bool = False) -> list[dict]:
+    category = leaf["task_category"]
     criterion_text = CRITERION_PROMPT.format(
         preceding_criteria="".join(f" -> {r}\n" for r in leaf["preceding"]),
         criterion=leaf["requirements"],
@@ -171,11 +178,10 @@ def build_messages(paper_md: str, addendum: str, submission_dir: Path, leaf: dic
             "is worse than the baseline, or the trend goes the opposite way). The reduced budget is not a reason to give "
             "'partial' to a result that points the opposite way; say in the reason that a longer run might change it."
         )
-    messages += [
-        {"role": "user", "content": criterion_text},
-        {"role": "user", "content": GRADING_PROMPT},
+    return [
+        {"role": "system", "content": build_context(paper_md, addendum, submission_dir, category)},
+        {"role": "user", "content": f"{criterion_text}\n\n{GRADING_PROMPT}"},
     ]
-    return messages
 
 
 def _client() -> OpenAI:

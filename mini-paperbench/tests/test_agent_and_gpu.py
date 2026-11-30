@@ -13,6 +13,45 @@ def test_pipeline_extract_block():
     assert pipeline.extract_block("plain text") == "plain text\n"
 
 
+def test_llm_merges_consecutive_user_messages():
+    from agent.llm import merge_user_messages
+
+    msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "a"}, {"role": "user", "content": "b"},
+            {"role": "assistant", "content": "x"}, {"role": "user", "content": "c"}]
+    assert merge_user_messages(msgs) == [{"role": "system", "content": "S"}, {"role": "user", "content": "a\n\nb"},
+                                         {"role": "assistant", "content": "x"}, {"role": "user", "content": "c"}]
+    assert msgs[1] == {"role": "user", "content": "a"}  # 원래 목록은 바꾸지 않는다
+
+
+def test_agent_calls_share_one_system_message_with_the_paper(tmp_path: Path, monkeypatch):
+    """P1~P5의 모든 호출이 같은 system(지시 + 논문 + addendum)을 쓰고, 바뀌는 부분은 user 하나에 간다(캐시)."""
+    from agent.llm import merge_user_messages
+
+    for k, v in (("LLM_BASE_URL", "http://127.0.0.1:9/v1"), ("LLM_API_KEY", "x"), ("LLM_MODEL", "m")):
+        monkeypatch.setenv(k, v)
+    agent = pipeline.Agent(tmp_path, "PAPER BODY", "ADDENDUM BODY")
+    sent: list[list[dict]] = []
+
+    def fake_chat(step, messages, **kw):
+        sent.append(merge_user_messages(messages))
+        if step == "P2":
+            return '{"files": [{"path": "src/model.py", "purpose": "the model"}]}'
+        return "```python\nx = 1\n```" if step != "P1" else "# analysis"
+
+    monkeypatch.setattr(agent.llm, "chat", fake_chat)
+    agent.p1_analyze()
+    agent.p2_plan()
+    agent.p3_write()
+    agent.p5_finish()
+    assert len(sent) == 6
+    systems = {m[0]["content"] for m in sent}
+    assert len(systems) == 1
+    system = systems.pop()
+    assert system.startswith(pipeline.SYSTEM) and "PAPER BODY" in system and "ADDENDUM BODY" in system
+    for m in sent:
+        assert [x["role"] for x in m] == ["system", "user"] and "PAPER BODY" not in m[1]["content"]
+
+
 def test_gpu_run_split_requirements_and_preinstalled():
     assert gpu_run.is_preinstalled("torch")
     assert gpu_run.is_preinstalled("NVIDIA_cublas_cu12")

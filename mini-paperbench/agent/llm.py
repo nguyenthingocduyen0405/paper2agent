@@ -1,4 +1,8 @@
-"""에이전트용 LLM 호출: 호출 수 상한, 기록(calls.jsonl), 재시도."""
+"""에이전트용 LLM 호출: 호출 수 상한, 기록(calls.jsonl), 재시도.
+
+이어진 user 메시지는 보내기 전에 하나로 합친다. claude-bridge는 user 메시지가 여럿이면 대화 기록으로 바꿔 보내면서
+system 프롬프트 끝에 안내문을 붙인다. 그러면 user 메시지가 하나인 호출과 system이 달라져 프롬프트 캐시를 같이 못 쓴다.
+"""
 import json
 import os
 import time
@@ -15,6 +19,18 @@ MAX_CALLS = 50  # run 하나의 호출 수 상한 (재시작해도 누적)
 
 class CallLimitExceeded(RuntimeError):
     pass
+
+
+def merge_user_messages(messages: list[dict]) -> list[dict]:
+    """바로 이어진 user 메시지(글자만 있는 것)를 빈 줄로 이어 하나로 만든다. 다른 메시지는 그대로 둔다."""
+    out: list[dict] = []
+    for m in messages:
+        if (out and m.get("role") == "user" and out[-1].get("role") == "user"
+                and isinstance(m.get("content"), str) and isinstance(out[-1].get("content"), str)):
+            out[-1] = {"role": "user", "content": f"{out[-1]['content']}\n\n{m['content']}"}
+        else:
+            out.append(m)
+    return out
 
 
 class LLM:
@@ -42,7 +58,7 @@ class LLM:
         if self.calls_so_far() >= MAX_CALLS:
             raise CallLimitExceeded(f"call limit {MAX_CALLS} reached")
         t = time.time()
-        resp = self._create(messages=messages, **kwargs)
+        resp = self._create(messages=merge_user_messages(messages), **kwargs)
         u = resp.usage
         details = getattr(u, "prompt_tokens_details", None)
         record = {

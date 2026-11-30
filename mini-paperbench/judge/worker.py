@@ -12,6 +12,11 @@
   예전 공용 스트림(pb:global:tasks)에 남은 메시지도 처리한다.
 - RUN_ID=<run>: 기존 단일 run 모드(scripts/k8s_run.sh, k8s_bench.sh와 호환).
 
+프롬프트 캐시: 같은 run의 같은 종류 리프는 system 메시지(논문 + 제출물)가 같아서 캐시를 같이 쓴다(judge/judge.py).
+워커 여러 개가 run의 첫 리프들을 한꺼번에 채점하면 아무도 캐시를 못 읽고 모두 처음부터 읽는다. 그래서 run·종류마다
+한 워커가 먼저 하나를 채점해 캐시를 채우고, 다른 워커는 그동안(최대 WARM_WAIT_SEC) 기다린다.
+호출 한도(RATE_LIMIT_TPM)에는 캐시를 채운 뒤로는 캐시에서 읽는 부분을 10%로 쳐서 넣는다.
+
 사용: python -m judge.worker --run multi
      python -m judge.worker --run r1 [--exit-when-done]
 """
@@ -29,12 +34,18 @@ from redis.exceptions import ResponseError
 
 from judge.common import (ACTIVE_RUNS, CLAIM_IDLE_SEC, GLOBAL_STREAM, GROUP, MAX_DELIVERIES,
                           MULTI_RUN_IDS, RATE_LIMIT_RPM, RATE_LIMIT_TPM, connect, k)
-from judge.judge import is_fatal_llm_error, judge_leaf
+from judge.judge import is_fatal_llm_error, judge_leaf, read_submission
 from judge.ratelimit import RateLimiter
 
 MAX_RUN_CACHE = 16
 # multi-run 모드에서 죽은 워커가 들고 있던 항목을 이 간격(초)마다 찾는다(CLAIM_IDLE_SEC보다 훨씬 짧으면 된다)
 RECLAIM_EVERY_SEC = float(os.environ.get("RECLAIM_EVERY_SEC", "15"))
+# 캐시를 채우는 첫 채점을 다른 워커가 기다리는 최대 시간(초). 기다리는 동안에도 메시지를 들고 있으므로
+# 기다린 시간 + 채점 시간이 CLAIM_IDLE_SEC보다 짧아야 다른 워커가 같은 항목을 되찾아 가지 않는다(k8s: 900초 → 225초).
+WARM_WAIT_SEC = float(os.environ.get("WARM_WAIT_SEC", str(min(240.0, CLAIM_IDLE_SEC / 4))))
+WARM_POLL_SEC = 2.0
+WARM_TTL_SEC = 3600  # '캐시를 채웠다' 표시를 남겨 두는 시간. 같은 run을 계속 채점하는 동안은 캐시도 살아 있다
+CRITERION_TOKENS = 2_000  # 리프마다 바뀌는 부분(기준 + 채점 지시)의 대략적인 토큰 수
 
 
 def wait_for_run(r, run: str, poll_sec: float = 5.0) -> None:
@@ -64,11 +75,17 @@ def _load_run_ctx(r, run: str, cache: collections.OrderedDict) -> dict | None:
         ).strip()
     except OSError:
         return None
+    try:
+        submission_chars = len(read_submission(submission_dir, "Code Development"))
+    except OSError:
+        submission_chars = 40_000
+    context_tokens = (len(paper_md) + len(addendum) + submission_chars + 8_000) // 4  # system 메시지
     ctx = {
         "paper_md": paper_md,
         "addendum": addendum,
         "submission_dir": submission_dir,
-        "est_tokens": (len(paper_md) + 40_000) // 4,
+        "est_tokens": context_tokens + CRITERION_TOKENS,               # 캐시를 못 읽을 때
+        "est_tokens_warm": context_tokens // 10 + CRITERION_TOKENS,   # 캐시에서 읽을 때(10%로 친다)
         "mock": meta.get("mock") == "1" or os.environ.get("MOCK_JUDGE") == "1",
         "quick": meta.get("quick") == "1",
     }
@@ -76,6 +93,32 @@ def _load_run_ctx(r, run: str, cache: collections.OrderedDict) -> dict | None:
     while len(cache) > MAX_RUN_CACHE:
         cache.popitem(last=False)
     return ctx
+
+
+def _warm_keys(run: str, category: str) -> tuple[str, str]:
+    return k(run, f"warm:{category}"), k(run, f"warming:{category}")
+
+
+def wait_or_warm(r, run: str, category: str, consumer: str, wait_sec: float | None = None) -> bool:
+    """이 run·종류의 캐시가 채워졌으면 바로 False. 아무도 채우고 있지 않으면 이 워커가 맡고 True(채점 뒤 warm_done).
+    다른 워커가 채우는 중이면 끝날 때까지 기다린다. 그 워커가 실패하면 이어받고, wait_sec이 지나면 그냥 채점한다."""
+    warm, warming = _warm_keys(run, category)
+    wait_sec = WARM_WAIT_SEC if wait_sec is None else wait_sec
+    deadline = time.time() + wait_sec
+    while not r.exists(warm):
+        if r.set(warming, consumer, nx=True, ex=max(1, int(wait_sec))):
+            return True
+        if time.time() >= deadline or r.exists(k(run, "aborted")):
+            break
+        time.sleep(WARM_POLL_SEC)
+    return False
+
+
+def warm_done(r, run: str, category: str, ok: bool) -> None:
+    warm, warming = _warm_keys(run, category)
+    if ok:
+        r.set(warm, "1", ex=WARM_TTL_SEC)
+    r.delete(warming)  # 실패했으면 기다리던 워커 하나가 이어받는다
 
 
 def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
@@ -119,14 +162,24 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
         ack_and_trim()
         return
 
+    # 모의 채점은 LLM을 부르지 않으므로 캐시를 채울 일도, 공용 호출 한도를 쓸 일도 없다(실제 작업이 쓸 한도를 뺏지 않게)
+    category = leaf["task_category"]
+    warming = False if ctx["mock"] else wait_or_warm(r, run, category, consumer)
+    if r.exists(k(run, "aborted")):  # 기다리는 동안 중단됐다
+        if warming:
+            warm_done(r, run, category, ok=False)
+        ack_and_trim()
+        return
     started = time.time()
     r.rpush(k(run, "events"), json.dumps({"leaf_id": leaf_id, "worker": consumer, "event": "start", "t": started}))
-    # 모의 채점은 LLM을 부르지 않으므로 공용 호출 한도를 쓰지 않는다(실제 작업이 쓸 한도를 뺏지 않게)
-    waited = 0.0 if ctx["mock"] else limiter.acquire(ctx["est_tokens"])
+    est = ctx["est_tokens"] if warming or not r.exists(_warm_keys(run, category)[0]) else ctx["est_tokens_warm"]
+    waited = 0.0 if ctx["mock"] else limiter.acquire(est)
     try:
         out = judge_leaf(ctx["paper_md"], ctx["addendum"], ctx["submission_dir"], leaf,
                          mock=ctx["mock"], quick=ctx["quick"])
     except Exception as e:  # ACK하지 않는다 → CLAIM_IDLE_SEC 뒤 다른 워커(또는 자신)가 다시 가져간다
+        if warming:
+            warm_done(r, run, category, ok=False)
         r.incr(k(run, "failures"))
         log(f"error on {leaf_id[:8]}: {type(e).__name__}: {str(e)[:200]}")
         if is_fatal_llm_error(e):
@@ -136,6 +189,8 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
                 ack_and_trim()
         return
     finished = time.time()
+    if warming:
+        warm_done(r, run, category, ok=True)
     if r.exists(k(run, "total")) and not r.exists(k(run, "aborted")):
         save({
             "leaf_id": leaf_id,

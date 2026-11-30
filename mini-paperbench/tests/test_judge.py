@@ -92,6 +92,25 @@ def test_build_messages_reproduce_log_inclusion(tmp_path: Path):
     assert not any("prefer 'partial'" in m["content"] for m in msgs_res_quick)
 
 
+def test_build_messages_shares_one_system_message_across_leaves(tmp_path: Path):
+    """논문·추가 설명·제출물은 system 하나에, 리프마다 바뀌는 기준은 user 하나에. 같은 run의 리프끼리 system이 같아야
+    claude-bridge에서 프롬프트 캐시를 읽는다(bridge는 user 메시지를 캐시하지 않는다)."""
+    (tmp_path / "train.py").write_text("print('train step')\n", encoding="utf-8")
+    a = {"requirements": "Implement model A", "task_category": "Code Development", "preceding": ["Root goal"]}
+    b = {"requirements": "Implement loss B", "task_category": "Code Development", "preceding": ["Root goal", "Losses"]}
+    ma = judge.build_messages("# Paper body", "Addendum text", tmp_path, a)
+    mb = judge.build_messages("# Paper body", "Addendum text", tmp_path, b)
+    assert [m["role"] for m in ma] == ["system", "user"]
+    assert ma[0] == mb[0]
+    system = ma[0]["content"]
+    assert system.startswith(judge.SYSTEM_PROMPT)
+    for text in ("# Paper body", "Addendum text", "print('train step')", "<reproduce.sh>"):
+        assert text in system
+    assert system.index("# Paper body") < system.index("Addendum text") < system.index("print('train step')")
+    assert "Implement model A" in ma[1]["content"] and "Implement model A" not in system
+    assert "Losses" in mb[1]["content"] and ma[1]["content"].endswith(judge.GRADING_PROMPT)
+
+
 def test_is_fatal_llm_error():
     req = httpx.Request("POST", "http://example.invalid/v1/chat/completions")
     rl_daily = RateLimitError("Quota exceeded PerDay", response=httpx.Response(429, request=req), body=None)

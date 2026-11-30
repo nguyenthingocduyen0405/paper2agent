@@ -93,6 +93,73 @@ def test_real_judging_still_uses_the_rate_limiter(r, tmp_path, monkeypatch):
     assert r.hlen(common.k("runA", "results")) == 2
 
 
+class RecordingLimiter(CountingLimiter):
+    def __init__(self):
+        super().__init__()
+        self.tokens: list[int] = []
+
+    def acquire(self, tokens):
+        self.tokens.append(tokens)
+        return super().acquire(tokens)
+
+
+def _ok(*_a, **_kw):
+    return {"score": 1, "verdict": "met", "summary": "", "reason": "ok", "usage": {"calls": 1}, "parse_retries": 0}
+
+
+def test_first_item_warms_the_cache_and_later_items_count_cached_tokens(r, tmp_path, monkeypatch):
+    pa, sa = _paper(tmp_path, "A")
+    (pa / "paper.md").write_text("# Paper A\n" + "x" * 80_000, encoding="utf-8")
+    generate_tasks.enqueue_run(r, "runA", pa, sa, _leaves("a", 3), global_queue=True)
+    monkeypatch.setattr(worker, "judge_leaf", _ok)
+    limiter = RecordingLimiter()
+    _run_all(r, limiter)
+    first, *rest = limiter.tokens
+    # 첫 항목은 논문 전체를, 캐시가 찬 뒤로는 캐시에서 읽는 부분을 10%로 쳐서 한도에 넣는다
+    assert first > 20_000 and rest == [rest[0]] * 2 and rest[0] < first / 3
+    assert r.exists(common.k("runA", "warm:Code Development"))
+    assert not r.exists(common.k("runA", "warming:Code Development"))
+
+
+def test_wait_or_warm_hands_over_when_the_warming_worker_fails(r, monkeypatch):
+    monkeypatch.setattr(worker, "WARM_POLL_SEC", 0.01)
+    run, cat = "runA", "Code Development"
+    assert worker.wait_or_warm(r, run, cat, "w1")                     # 아무도 안 채웠다: w1이 맡는다
+    assert not worker.wait_or_warm(r, run, cat, "w2", wait_sec=0.05)  # w1이 채우는 중: 기다리다 그냥 채점한다
+    worker.warm_done(r, run, cat, ok=False)                           # w1 실패
+    assert worker.wait_or_warm(r, run, cat, "w2")                     # w2가 이어받는다
+    worker.warm_done(r, run, cat, ok=True)
+    assert not worker.wait_or_warm(r, run, cat, "w3", wait_sec=0.05)
+    # 다른 종류의 리프는 system 메시지가 달라서 따로 채운다
+    assert worker.wait_or_warm(r, run, "Result Analysis", "w3")
+
+
+def test_failed_warm_call_lets_the_next_worker_warm(r, tmp_path, monkeypatch):
+    pa, sa = _paper(tmp_path, "A")
+    generate_tasks.enqueue_run(r, "runA", pa, sa, _leaves("a", 1), global_queue=True)
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("bridge down")
+
+    monkeypatch.setattr(worker, "judge_leaf", boom)
+    assert worker.multi_step(r, "w1", CountingLimiter(), collections.OrderedDict(), {}, block_ms=None)
+    assert not r.exists(common.k("runA", "warming:Code Development"))
+    assert not r.exists(common.k("runA", "warm:Code Development"))
+
+
+def test_run_aborted_while_waiting_for_the_warm_call(r, tmp_path, monkeypatch):
+    pa, sa = _paper(tmp_path, "A")
+    generate_tasks.enqueue_run(r, "runA", pa, sa, _leaves("a", 1), global_queue=True)
+    r.set(common.k("runA", "warming:Code Development"), "w9")  # 다른 워커가 캐시를 채우는 중
+    called = []
+    monkeypatch.setattr(worker, "judge_leaf", lambda *a, **kw: called.append(1) or _ok())
+    monkeypatch.setattr(worker, "WARM_POLL_SEC", 0)
+    monkeypatch.setattr(worker.time, "sleep", lambda _s: r.set(common.k("runA", "aborted"), "cancelled"))
+    assert worker.multi_step(r, "w1", CountingLimiter(), collections.OrderedDict(), {}, block_ms=None)
+    assert called == [] and r.hlen(common.k("runA", "results")) == 0
+    assert r.xpending(common.k("runA", "tasks"), common.GROUP)["pending"] == 0  # 버리고 ACK했다
+
+
 def test_new_run_starts_while_a_big_run_is_in_progress(r, tmp_path):
     pa, sa = _paper(tmp_path, "A")
     pb, sb = _paper(tmp_path, "B")

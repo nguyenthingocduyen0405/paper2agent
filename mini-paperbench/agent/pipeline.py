@@ -7,7 +7,9 @@ P4 점검 → py_compile 문법 검사. 오류 파일은 다시 만들고, 참�
 P5 마무리 → requirements.txt, reproduce.sh, README.md
 
 모든 중간 결과는 run 폴더에 저장한다. 다시 실행하면 이미 있는 결과는 건너뛴다.
-모든 호출에서 논문을 맨 앞에 둔다(캐시 할인).
+모든 호출에서 논문(과 addendum)을 system 메시지에 둔다. claude-bridge는 system만 프롬프트 캐시에 걸리므로
+첫 호출 뒤로는 논문을 캐시에서 읽는다. 호출마다 바뀌는 분석·설계·지금까지 쓴 파일·지시는 user 메시지 하나로 보낸다(agent/llm.py).
+답 형식(JSON 스키마)이 있는 호출(P2, 수정 계획)은 형식이 프롬프트 맨 앞에 들어가서 그 호출만 캐시를 따로 쓴다.
 
 사용: python -m agent.pipeline --run-id a1
 """
@@ -61,15 +63,12 @@ class Agent:
         self.addendum = addendum
         self.llm = LLM(run_dir)
 
-    # 모든 호출의 앞부분: 시스템 + 논문 + addendum (같은 내용이라 캐시된다)
+    # 모든 호출의 앞부분: system 하나에 지시 + 논문 + addendum (호출마다 같아서 캐시에서 읽는다)
     def _prefix(self) -> list[dict]:
-        msgs = [
-            {"role": "system", "content": SYSTEM},
-            {"role": "user", "content": f"The paper is below:\n<paper>\n{self.paper_md}\n</paper>"},
-        ]
+        text = f"{SYSTEM}\n\nThe paper is below:\n<paper>\n{self.paper_md}\n</paper>"
         if self.addendum:
-            msgs.append({"role": "user", "content": f"The addendum below clarifies the paper and the scope of the reproduction. Follow it:\n<addendum>\n{self.addendum}\n</addendum>"})
-        return msgs
+            text += f"\n\nThe addendum below clarifies the paper and the scope of the reproduction. Follow it:\n<addendum>\n{self.addendum}\n</addendum>"
+        return [{"role": "system", "content": text}]
 
     def _context(self) -> list[dict]:
         """P2 이후 호출의 공통 맥락: 분석 + 설계 + 지금까지 쓴 파일."""
