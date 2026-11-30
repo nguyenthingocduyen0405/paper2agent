@@ -57,13 +57,17 @@ SPLIT = """Below is one section of the grading rubric for reproducing this paper
 Make this section as detailed as a careful expert grader would need. For every item decide:
 - If the item already states one specific requirement that a grader can check pass or fail in a few minutes,
   keep it as it is: keep_as_is = true and no children.
-- Otherwise split it into smaller requirements (children). Each child states exactly one requirement that can be judged
-  pass or fail on its own: one method step, formula, architectural detail, data-processing step, hyperparameter value,
-  training or evaluation setting, metric, or result claim.
+- Otherwise split it into smaller requirements (children). Each child states one requirement that can be judged
+  pass or fail on its own: one method step, formula, architectural detail, data-processing step, the configuration of one
+  component (an optimizer with its learning rate, momentum and weight decay is one child, not three), evaluation setting,
+  metric, or result claim.
 
 Rules for children:
 - Split deeper where the paper describes the core method or an experiment in detail. Do not split routine work into
   trivial programming steps (importing libraries, defining functions, saving files).
+- Do not split an item whose parts a grader would check by reading the same few lines of code, such as the settings of
+  one optimizer, one model or one data loader. Split settings only when the paper uses different values in different
+  experiments.
 - Only write requirements that the paper (including its appendix) states. Do not invent values.
 - Together, the children of an item must cover everything the item asks for.
 - Each child keeps a category: "Code Development", "Code Execution" or "Result Analysis".
@@ -80,12 +84,17 @@ REVIEW = """Below is the complete grading rubric written for reproducing this pa
 
 Check this rubric against the paper as a careful expert grader would, and list the edits it needs:
 - "add": a requirement that the paper states and a grader would need, but that no item covers (a method step, formula,
-  architectural detail, data-processing step, hyperparameter value, training or evaluation setting, metric, or result claim).
+  architectural detail, data-processing step, configuration, evaluation setting, metric, or result claim). Check in particular
+  what the experiments need even though it is not the paper's own contribution: loading each dataset and its splits (or each
+  environment), the pretrained models or encoders used, the evaluation metrics, and every baseline the paper compares against.
   target = the number of the section it belongs to. Give the new item.
 - "fix": an item that misstates the paper (a wrong value, formula, setting or claim) or has the wrong category.
   target = the item's number. Give the corrected item.
-- "remove": an item that the paper does not state, that repeats another item, or that is a trivial programming step
-  (importing libraries, defining functions, saving files). target = the item's number.
+- "remove": an item that the paper does not state, that repeats another item (also a setting already stated in an earlier
+  section: keep the first one), or that is a trivial programming step (importing libraries, defining functions, saving
+  files). target = the item's number.
+- Items that list the settings of one component one by one (for example the optimizer, its learning rate and its weight
+  decay as separate items): "fix" the first of them so that it states all those settings together, and "remove" the others.
 Do not rewrite items that are already correct, and do not split items. Every new or corrected item needs its own
 "evidence": the passage of the paper it comes from, copied word for word, about 5 to 40 words.
 Give a short reason for every edit. Return an empty list if nothing needs changing.

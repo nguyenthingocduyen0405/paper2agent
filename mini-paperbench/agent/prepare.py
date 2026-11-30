@@ -50,7 +50,8 @@ INSTRUCTION_TEMPLATE = """Write the grading rubric for reproducing this paper.
 
 Group the items into sections, one per core contribution or experiment of the paper (usually 3 to 8 sections).
 Each item must:
-- state exactly one requirement that can be judged pass or fail;
+- state one requirement that can be judged pass or fail by reading one place in the code. The settings of one component
+  belong together in one item (write "Training uses Adam with learning rate 1e-3 and no weight decay", not three items);
 - be specific to this paper: name the concrete method step, formula, architecture, dataset, split, hyperparameter value or metric
   (write "The learning rate is set to 1e-3 for all runs", not "Hyperparameters follow the paper");
 - be understandable on its own, without reading the other items.
@@ -61,7 +62,12 @@ Item categories:
 - "Result Analysis": the produced results match or support a specific claim of the paper (a number in a table, a trend in a figure).
 
 {count_rule}
-Cover every core contribution. Do not write items about the writing, related work, or anything the paper (or the addendum, if given) puts out of scope.
+Cover every core contribution, and also what the experiments need in order to run as the paper describes them, even though it is
+not the paper's own contribution: loading each dataset and its splits (or setting up each environment), the pretrained models or
+encoders the paper uses, the evaluation metrics (for example FID or perplexity), and every baseline the paper compares against
+(say where its code comes from if the paper gives it). Write each setting once: settings shared by several experiments go in the
+first section that uses them.
+Do not write items about the writing, related work, or anything the paper (or the addendum, if given) puts out of scope.
 
 For every item also give "evidence": the passage of the paper (or the addendum) that the requirement comes from,
 copied word for word, about 5 to 40 words, so that a reader can find it in the paper. Do not paraphrase, translate, or join passages
