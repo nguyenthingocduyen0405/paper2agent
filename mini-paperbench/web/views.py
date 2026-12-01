@@ -263,11 +263,11 @@ def _leaves(path: Path) -> dict:
 
 def _repair_summaries(job: dict) -> list[tuple[int, dict]]:
     out = []
-    for k in range(1, records.repair_rounds(job) + 1):
+    for rnd in range(1, records.repair_rounds(job) + 1):
         try:
-            out.append((k, json.loads((records.repair_dir(job, k) / "summary.json").read_text())))
+            out.append((rnd, json.loads((records.repair_dir(job, rnd) / "summary.json").read_text())))
         except (OSError, ValueError):
-            out.append((k, {}))
+            out.append((rnd, {}))
     return out
 
 
@@ -276,13 +276,13 @@ def repair_diff(job: dict) -> str:
     rep = job.get("repair") or {}
     kept = rep.get("kept")
     parts = []
-    for k, _ in _repair_summaries(job):
-        if kept is not None and k > kept:
+    for rnd, _ in _repair_summaries(job):
+        if kept is not None and rnd > kept:
             break
-        path = records.repair_dir(job, k) / "changes.diff"
+        path = records.repair_dir(job, rnd) / "changes.diff"
         text = path.read_text(errors="replace") if path.is_file() else ""
         if text.strip():
-            parts.append((f"# {k}번째 수정\n" if records.repair_rounds(job) > 1 else "") + text)
+            parts.append((f"# {rnd}번째 수정\n" if records.repair_rounds(job) > 1 else "") + text)
     return "\n".join(parts)
 
 
@@ -359,8 +359,8 @@ def summary(job: dict) -> str:
     if stage in ("repair_wait", "repair"):
         rep = job.get("repair") or {}
         b = rep["rounds"][-1]["score"] if rep.get("rounds") else (rep.get("before") or {})
-        k = records.repair_rounds(job)
-        return f"미충족 {(b.get('judged') or 0) - (b.get('passed') or 0)}개 고치는 중" + (f" ({k}번째)" if k > 1 else "")
+        rnd = records.repair_rounds(job)
+        return f"미충족 {(b.get('judged') or 0) - (b.get('passed') or 0)}개 고치는 중" + (f" ({rnd}번째)" if rnd > 1 else "")
     if stage == "judge":
         j = judge_progress(job)
         again = "다시 " if (job.get("repair") or {}).get("rejudge") else ""

@@ -181,3 +181,34 @@ def test_repair_failure_in_a_later_round_keeps_the_previous_round(tmp_path, monk
     assert job["status"] == "done" and job["judge_run"] == "j9r1" and job["score"]["passed"] == 6
     assert "1번째 수정 결과" in job["events"][-1]["text"]
     assert (tmp_path / "sub" / "a.py").read_text() == "round 1\n"
+
+
+class _DictRedis:
+    """fakeredis 없이도 도는 아주 작은 Redis 대역(get/exists/hlen/set만)."""
+
+    def __init__(self, data: dict | None = None):
+        self.data = dict(data or {})
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def exists(self, key):
+        return int(key in self.data)
+
+    def hlen(self, key):
+        return len(self.data.get(key) or {})
+
+    def set(self, key, value, **kw):
+        self.data[key] = value
+
+
+def test_step_judge_scoring_runs_without_fakeredis(monkeypatch):
+    """검증 단계 한 차례가 예외 없이 돈다(step 안의 지역 변수가 Redis 키 함수 k를 가리던 오류의 회귀 시험)."""
+    from judge.common import k
+
+    r = _DictRedis({k("j10", "total"): "3", k("j10", "results"): {"a": "1"}})
+    monkeypatch.setattr(orchestrator, "_redis", r)
+    monkeypatch.setattr(orchestrator, "MULTI_RUN_JUDGE", True)
+    job = {"id": "j10", "stage": "judge", "judge_step": "scoring", "status": "running", "judge_run": "j10", "events": []}
+    orchestrator.step(job, {"prepare": 0, "agent": 0, "judge": 1, "gpu": 0})
+    assert job["status"] == "running" and job["stage"] == "judge"

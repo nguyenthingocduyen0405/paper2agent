@@ -73,8 +73,8 @@ def _round(job: dict) -> int:
 
 
 def repair_job(job: dict) -> str:
-    k = _round(job)
-    return k8s.job_name("repair", job["id"] + _sfx(job) + (f"n{k}" if k > 1 else ""))
+    rnd = _round(job)
+    return k8s.job_name("repair", job["id"] + _sfx(job) + (f"n{rnd}" if rnd > 1 else ""))
 
 
 def gen_job(job: dict) -> str:
@@ -179,27 +179,27 @@ def _undo_repair(job: dict, message: str, detail: str = "") -> None:
 
 
 def _undo_text(job: dict) -> str:
-    k = _round(job)
-    return "고치기 전 코드와 첫 검증 결과로 마칩니다" if k == 1 else f"{k - 1}번째 수정 결과로 마칩니다"
+    rnd = _round(job)
+    return "고치기 전 코드와 첫 검증 결과로 마칩니다" if rnd == 1 else f"{rnd - 1}번째 수정 결과로 마칩니다"
 
 
 def _after_rejudge(job: dict, score: dict) -> None:
     """k번째 바퀴의 재검증이 끝났다: 점수가 내려갔으면 되돌리고, 올랐고 미충족이 남았으면 한 바퀴 더 고친다."""
     rep = job["repair"]
-    k = _round(job)
+    rnd = _round(job)
     prev = rep["rounds"][-1]["score"] if rep.get("rounds") else rep["before"]
-    rep.setdefault("rounds", []).append({"round": k, "run": job["judge_run"], "score": score,
+    rep.setdefault("rounds", []).append({"round": rnd, "run": job["judge_run"], "score": score,
                                          "changed": rep.get("changed") or []})
     rep["rejudge"] = False
-    text = f"{k}번째 수정 뒤 다시 검증을 마쳤습니다: 충족 {prev['passed']}/{prev['judged']} → {score['passed']}/{score['judged']}"
+    text = f"{rnd}번째 수정 뒤 다시 검증을 마쳤습니다: 충족 {prev['passed']}/{prev['judged']} → {score['passed']}/{score['judged']}"
     if _value(score) < _value(prev):
         store.add_event(job, text)
-        _keep_round(job, k - 1, f"{k}번째 수정 뒤 점수가 내려가서 코드를 되돌리고 "
-                    + ("첫 검증 결과로 마칩니다" if k == 1 else f"{k - 1}번째 수정 결과로 마칩니다"))
+        _keep_round(job, rnd - 1, f"{rnd}번째 수정 뒤 점수가 내려가서 코드를 되돌리고 "
+                    + ("첫 검증 결과로 마칩니다" if rnd == 1 else f"{rnd - 1}번째 수정 결과로 마칩니다"))
         return
     records.after_rejudge(job)
-    if k < MAX_REPAIR_ROUNDS and score["judged"] > score["passed"] and _value(score) > _value(prev):
-        rep["round"] = k + 1
+    if rnd < MAX_REPAIR_ROUNDS and score["judged"] > score["passed"] and _value(score) > _value(prev):
+        rep["round"] = rnd + 1
         job.update(stage="repair_wait", score=score)
         store.add_event(job, f"{text}. 남은 미충족 {score['judged'] - score['passed']}개로 한 번 더 고칩니다")
         return
@@ -454,16 +454,16 @@ def step(job: dict, busy: dict) -> None:
             rep.update(finished_at=time.time(), changed=s["changed_files"], reverted=s.get("reverted", []),
                        not_fixable=len(s.get("not_fixable", [])))
             records.after_repair(job)
-            k = _round(job)
+            rnd = _round(job)
             if s["changed_files"]:
-                run = f"{job['id']}r{k}"
+                run = f"{job['id']}r{rnd}"
                 rep.update(rejudge=True, run=run)
                 job.update(judge_run=run, stage="judge_wait")
-                store.add_event(job, f"{k}번째 수정: 코드를 고쳤습니다(파일 {len(s['changed_files'])}개: {', '.join(s['changed_files'])})")
-            elif k == 1:
+                store.add_event(job, f"{rnd}번째 수정: 코드를 고쳤습니다(파일 {len(s['changed_files'])}개: {', '.join(s['changed_files'])})")
+            elif rnd == 1:
                 _finish(job, rep["before"], "코드를 고쳐서 충족할 수 있는 미충족 항목이 없어 첫 검증 결과로 마칩니다")
             else:
-                _keep_round(job, k - 1, f"더 고칠 수 있는 미충족 항목이 없어 {k - 1}번째 수정 결과로 마칩니다")
+                _keep_round(job, rnd - 1, f"더 고칠 수 있는 미충족 항목이 없어 {rnd - 1}번째 수정 결과로 마칩니다")
         elif state in ("failed", "missing"):
             _save_log(job, repair_job(job), "repair.log")
             records.after_repair(job)
