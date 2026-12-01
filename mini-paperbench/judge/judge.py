@@ -12,6 +12,7 @@
 import json
 import os
 import random
+import re
 import time
 from pathlib import Path
 from typing import Literal
@@ -99,6 +100,18 @@ def is_fatal_llm_error(e: Exception) -> bool:
     if isinstance(e, RateLimitError):
         return "PerDay" in str(e) or "subscription rate limit" in str(e)
     return isinstance(e, APIStatusError) and e.status_code in (401, 402, 403)
+
+
+def is_quota_error(e: Exception) -> bool:
+    """Claude 구독 사용 한도(claude-bridge의 429)나 Gemini 하루 한도. 워커는 run을 멈추지 않고 한도가 풀릴 때까지 쉰다
+    (judge/worker.py). agent/llm.py에 같은 판단이 있다(이미지가 달라 함께 쓰지 못한다)."""
+    return isinstance(e, RateLimitError) and ("subscription rate limit" in str(e) or "PerDay" in str(e))
+
+
+def quota_resets_at(e: Exception) -> int | None:
+    """claude-bridge가 429 문구에 붙인 한도가 풀리는 시각(resets_at=<unix 초>). 없으면 None."""
+    m = re.search(r"resets_at=(\d+)", str(e))
+    return int(m.group(1)) if m else None
 
 
 VERDICTS = ("met", "partial", "not_met")

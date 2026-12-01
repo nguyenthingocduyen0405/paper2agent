@@ -1,0 +1,145 @@
+"""Claude 구독 사용량을 보고 LLM을 쓰는 단계를 시작할지, 워커를 쉬게 할지 정한다.
+
+claude-bridge는 Claude Code가 호출마다 알려 주는 구독 사용량(5시간 창, 7일 창의 사용 비율과 다시 채워지는 시각)을
+GET /v1/usage로 보여 준다(LLM을 부르지 않는다). 웹은 이것을 CACHE_SEC마다 읽어
+- 사용 비율이 시작 기준(5시간 START_MAX_5H, 7일 START_MAX_7D) 이상이면 LLM을 쓰는 새 단계(채점 기준 설계, 코드 작성,
+  검증, 코드 고치기, GPU 실행)를 시작하지 않고 작업을 '사용 한도 대기'로 둔다. 진행 중인 단계는 끝까지 간다.
+- 어느 창이든 한도에 걸렸거나(rejected) 멈춤 기준(PAUSE_AT) 이상이면 그 창이 다시 채워질 때까지 judge 워커도 쉬게 한다
+  (judge/common.py의 LLM_PAUSE_KEY). 남은 몫은 사람이 직접 쓰는 Claude를 위해 남겨 둔다.
+창이 다시 채워지는 시각이 지나면 그 창은 0으로 본다. 다음 호출이 실제 값을 다시 알려 준다.
+사용량을 모르면(브리지가 막 다시 떴거나 응답하지 않음) 막지 않는다. 한도에 걸리면 그때 각 단계가 기다린다.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+from judge.common import LLM_PAUSE_REASON_KEY, llm_paused_until, pause_llm
+
+log = logging.getLogger("usage_limit")
+
+START_MAX_5H = float(os.environ.get("CLAUDE_START_MAX_5H", "0.80"))
+START_MAX_7D = float(os.environ.get("CLAUDE_START_MAX_7D", "0.90"))
+PAUSE_AT = float(os.environ.get("CLAUDE_PAUSE_AT", "0.95"))
+UNKNOWN_RESET_SEC = 600  # 다시 채워지는 시각을 모를 때 기다렸다가 다시 보는 시간
+CACHE_SEC = 20
+WINDOW_LABEL = {"five_hour": "5시간", "seven_day": "7일", "seven_day_opus": "7일(Opus)",
+                "seven_day_sonnet": "7일(Sonnet)", "overage": "추가 사용"}
+
+_cache: dict = {"at": 0.0, "data": None}
+KST = timezone(timedelta(hours=9))
+
+
+def fmt_kst(t: float | None) -> str:
+    """이벤트 글에 쓰는 한국 시각(예: 12-03 02:00)."""
+    return datetime.fromtimestamp(t, KST).strftime("%m-%d %H:%M") if t else "알 수 없는 시각"
+
+
+def _url() -> str | None:
+    if os.environ.get("LLM_USAGE_URL"):
+        return os.environ["LLM_USAGE_URL"]
+    base = os.environ.get("LLM_BASE_URL", "").rstrip("/")
+    return f"{base}/usage" if base else None
+
+
+def fetch(force: bool = False) -> dict | None:
+    """브리지가 마지막으로 받은 사용량. 읽지 못하면 마지막으로 읽은 값(없으면 None)."""
+    now = time.time()
+    if not force and now - _cache["at"] < CACHE_SEC:
+        return _cache["data"]
+    _cache["at"] = now
+    url = _url()
+    if not url:
+        return _cache["data"]
+    try:
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            data = json.loads(resp.read())
+        if isinstance(data, dict):
+            _cache["data"] = data
+    except Exception as e:  # 브리지가 다시 뜨는 중이거나 예전 버전(이 경로가 없음): 막지 않는다
+        log.debug("usage fetch failed: %s", e)
+    return _cache["data"]
+
+
+def _start_max(window: str) -> float:
+    return START_MAX_5H if window == "five_hour" else START_MAX_7D
+
+
+def decide(usage: dict | None, paused_until: float | None, now: float | None = None) -> dict:
+    """사용량과 워커 쉼 표시로 정한다.
+    start: LLM을 쓰는 새 단계를 시작해도 되는가. pause_until: 워커를 이 시각까지 쉬게 할 것(없으면 None).
+    until: 막혔으면 다시 볼 수 있는 시각. reason: 화면에 쓸 이유. windows: 창마다 사용 비율과 다시 채워지는 시각."""
+    now = time.time() if now is None else now
+    windows: dict[str, dict] = {}
+    for name, w in ((usage or {}).get("windows") or {}).items():
+        util, reset, status = w.get("utilization"), w.get("resets_at"), w.get("status")
+        if reset and reset <= now:  # 창이 이미 다시 채워졌다
+            util, status = 0.0, "allowed"
+        windows[name] = {"utilization": util, "resets_at": reset if reset and reset > now else None, "status": status,
+                         "label": WINDOW_LABEL.get(name, name), "start_max": _start_max(name)}
+    hard = [(n, w) for n, w in windows.items()
+            if w["status"] == "rejected" or (w["utilization"] is not None and w["utilization"] >= PAUSE_AT)]
+    soft = [(n, w) for n, w in windows.items()
+            if (w["utilization"] is not None and w["utilization"] >= w["start_max"]) or w["status"] == "rejected"]
+    out = {"start": True, "pause_until": None, "until": None, "reason": "", "windows": windows,
+           "known": bool(windows), "updated_at": (usage or {}).get("updated_at"),
+           "start_max": {"5h": START_MAX_5H, "7d": START_MAX_7D}, "pause_at": PAUSE_AT}
+    if hard:
+        until = max((w["resets_at"] or now + UNKNOWN_RESET_SEC) for _, w in hard)
+        out.update(start=False, pause_until=until, until=until,
+                   reason=f"Claude 사용량이 한도에 가까워({_describe(hard)}) 다시 채워질 때까지 LLM 호출을 쉽니다")
+    elif soft:
+        until = max((w["resets_at"] or now + UNKNOWN_RESET_SEC) for _, w in soft)
+        out.update(start=False, until=until,
+                   reason=f"Claude 사용량이 시작 기준을 넘어({_describe(soft)}) 새 단계를 시작하지 않습니다")
+    if paused_until and paused_until > now and (out["until"] is None or paused_until > out["until"]):
+        out.update(start=False, until=paused_until,
+                   reason=out["reason"] or "Claude 사용 한도에 걸려 다시 채워질 때까지 LLM 호출을 쉽니다")
+    return out
+
+
+def _describe(items: list[tuple[str, dict]]) -> str:
+    parts = []
+    for _, w in items:
+        util = "한도에 걸림" if w["status"] == "rejected" else f"{round(100 * (w['utilization'] or 0))}%"
+        parts.append(f"{w['label']} {util}")
+    return ", ".join(parts)
+
+
+def snapshot(r) -> dict:
+    """화면용: 지금 판단(바꾸는 것 없음). 워커가 쉬는 중이면 그 이유도 붙인다."""
+    paused = None
+    why = None
+    if r is not None:
+        try:
+            paused = llm_paused_until(r)
+            why = r.get(LLM_PAUSE_REASON_KEY) if paused else None
+        except Exception:
+            log.debug("could not read the LLM pause key", exc_info=True)
+    g = decide(fetch(), paused)
+    g["paused_until"], g["pause_reason"] = paused, why
+    return g
+
+
+def gate(r) -> dict:
+    """이번 차례의 판단. 브리지가 멈춤 기준을 넘었다고 하면 워커도 쉬게 한다(r: Redis, 없으면 None)."""
+    paused = None
+    if r is not None:
+        try:
+            paused = llm_paused_until(r)
+        except Exception:
+            log.debug("could not read the LLM pause key", exc_info=True)
+    g = decide(fetch(), paused)
+    if r is not None and g["pause_until"] and (paused is None or g["pause_until"] > paused):
+        try:
+            pause_llm(r, g["pause_until"], g["reason"])
+        except Exception:
+            log.warning("could not set the LLM pause key", exc_info=True)
+    return g
+
+
+OPEN = {"start": True, "pause_until": None, "until": None, "reason": "", "windows": {}, "known": False}

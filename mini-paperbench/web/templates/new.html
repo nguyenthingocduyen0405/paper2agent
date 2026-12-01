@@ -38,6 +38,9 @@
     {% if quota %}
     <p class="hint">오늘 {{ quota.used }}개를 만들었습니다. {{ quota.left }}개를 더 만들 수 있습니다(하루 {{ quota.limit }}개).</p>
     {% endif %}
+    {% if claude %}
+    <div class="alert warn small mt">{{ claude.reason }}. 지금 만든 작업은 {% if claude.until %}{{ fmt_time(claude.until) }} 이후에{% else %}사용량이 줄어든 뒤에{% endif %} 시작합니다.</div>
+    {% endif %}
     <div class="actions mt">
       <button class="btn btn-primary" type="submit"{% if quota and quota.left <= 0 %} disabled{% endif %}>시작하기</button>
       <span class="muted small">끝까지 수십 분이 걸릴 수 있습니다. 창을 닫아도 작업은 계속됩니다.</span>

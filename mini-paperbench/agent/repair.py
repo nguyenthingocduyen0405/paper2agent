@@ -196,7 +196,12 @@ def repair(run_dir: Path, rep_dir: Path, before: Path, paper_dir: Path, results_
         return summary
     snapshot(sub, before)
     start = rep_dir / "submission_start"  # 이 바퀴를 시작할 때 코드(바뀐 내용 diff, 되돌리기용)
-    if not start.exists():
+    if start.exists():
+        # 이 바퀴를 전에 시작했다가 멈췄다(Claude 사용 한도 등): 반쯤 고친 코드를 버리고 시작할 때 코드로 다시 한다.
+        # 고치기 계획(plan.json)은 그대로 쓴다
+        shutil.rmtree(sub, ignore_errors=True)
+        shutil.copytree(start, sub)
+    else:
         shutil.copytree(sub, start, ignore=shutil.ignore_patterns("__pycache__"))
 
     listing = "\n\n".join(f"{x['fid']}: {x['requirement']}\n  Judge's reason: {x['reason']}" for x in items)

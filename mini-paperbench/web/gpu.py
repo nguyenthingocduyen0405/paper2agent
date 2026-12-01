@@ -15,9 +15,9 @@ from pathlib import Path
 
 from sqlalchemy import select
 
-from judge.common import connect, expire_run, k
+from judge.common import connect, expire_run, k, llm_paused_until
 from judge.rubric import load_leaves
-from web import db, k8s, records, store
+from web import db, k8s, records, store, usage_limit
 
 log = logging.getLogger("gpu")
 EXEC_CATEGORIES = ("Code Execution", "Result Analysis")
@@ -138,6 +138,7 @@ def judge_busy(jobs: list[dict] | None = None) -> bool:
 
 def _end(job: dict, status: str, error: str) -> None:
     g = job["gpu"]
+    g.pop("quota_wait", None)
     g.update(status=status, finished_at=time.time())
     if error:
         g["error"] = error
@@ -176,11 +177,27 @@ def _read_result(job: dict) -> dict | None:
     return res if res.get("finished_at", 0) >= job["gpu"].get("started_at", 0) else None
 
 
+def _llm_ok(job: dict, busy: dict, what: str) -> bool:
+    """LLM을 쓰는 GPU 단계(실행 중 오류 고치기, 실행·결과 검증)를 지금 시작해도 되는가(web/usage_limit.py).
+    Claude 사용량이 기준을 넘었으면 g['quota_wait']로 표시하고 False(orchestrator._llm_ok와 같은 규칙)."""
+    g = job["gpu"]
+    gate = busy.get("llm") or usage_limit.OPEN
+    if job.get("mock") or gate["start"]:
+        if g.pop("quota_wait", None):
+            store.add_event(job, f"Claude 사용량이 기준 아래로 내려가 {what} 단계를 시작합니다")
+        return True
+    if not g.get("quota_wait"):
+        store.add_event(job, f"{gate['reason']}. {what} 단계는 {usage_limit.fmt_kst(gate['until'])} 이후에 시작합니다")
+    g["quota_wait"] = {"since": (g.get("quota_wait") or {}).get("since") or time.time(), "until": gate["until"],
+                       "reason": gate["reason"], "what": what}
+    return False
+
+
 def step(job: dict, busy: dict) -> None:
     g = job["gpu"]
     st = g["status"]
     if st == "queued":
-        if busy["gpu"] >= MAX_GPU_RUNS:
+        if busy["gpu"] >= MAX_GPU_RUNS or not _llm_ok(job, busy, "GPU 실행"):
             return
         name = k8s.job_name("gpu", f"{job['id']}-{g['n']}")
         k8s.create_job("gpu-run", name, ["--run-id", job["id"], "--submission-dir", job["submission_dir"],
@@ -217,7 +234,7 @@ def step(job: dict, busy: dict) -> None:
     elif st == "judge_wait":
         multi = os.environ.get("MULTI_RUN_JUDGE", "1") == "1"
         limit = int(os.environ.get("MAX_JUDGE_JOBS", "4")) if multi else 1
-        if int(busy["judge"]) >= limit:
+        if int(busy["judge"]) >= limit or not _llm_ok(job, busy, "실행·결과 검증"):
             return
         judged = g["result"]["judged_dir"]
         args = ["--run", g["exec_run"], "--paper-dir", job["paper_dir"], "--submission-dir", judged]
@@ -265,6 +282,9 @@ def step(job: dict, busy: dict) -> None:
                            ["--run", run, "--label", f"web {job['id']} gpu {g['n']}, {total} tasks"])
             g["status"] = "analyze"
             return
+        if llm_paused_until(r):  # Claude 사용 한도로 워커가 쉬는 중: 멈춘 것이 아니다
+            _seen[run] = (done, time.time())
+            return
         seen, since = _seen.get(run, (-1, time.time()))
         if done != seen:
             _seen[run] = (done, time.time())
@@ -295,11 +315,17 @@ _step_errors: dict[str, int] = {}
 MAX_STEP_ERRORS = int(os.environ.get("MAX_STEP_ERRORS", "120"))
 
 
+def _signature(job: dict) -> tuple:
+    """이것이 바뀌면 DB에 저장한다(orchestrator._signature와 같은 생각: 사용 한도 대기와 그 시각도 넣는다)."""
+    w = job["gpu"].get("quota_wait")
+    return state(job), job["gpu"].get("judge_step"), ("wait", w.get("until")) if w else None
+
+
 def tick(busy: dict) -> None:
     jobs = active_jobs()
     busy.setdefault("gpu", sum(1 for j in jobs if state(j) == "running"))
     for job in jobs:
-        before = (state(job), job["gpu"].get("judge_step"))
+        before = _signature(job)
         try:
             step(job, busy)
             _step_errors.pop(job["id"], None)
@@ -310,7 +336,7 @@ def tick(busy: dict) -> None:
                 continue
             _step_errors.pop(job["id"], None)
             _end(job, "failed", f"GPU 단계 진행 중 같은 오류가 반복되었습니다: {type(e).__name__}: {e}")
-        if (state(job), job["gpu"].get("judge_step")) != before:
+        if _signature(job) != before:
             store.save(job)
             _save_run(job)
             log.info("job %s gpu → %s", job["id"], state(job))

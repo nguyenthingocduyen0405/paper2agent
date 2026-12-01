@@ -25,6 +25,14 @@
   {% if job.cancel_requested and job.status == 'running' %}
   <div class="alert warn">{{ job.cancel_requested }}님이 취소를 요청했습니다. 실행 중인 Job을 멈추는 중입니다.</div>
   {% endif %}
+  {% set qw = job.quota_wait if job.status == 'running' else (gpu.quota_wait if gpu and gpu.active else none) %}
+  {% if qw %}
+  <div class="alert warn">
+    <strong>Claude 사용 한도 대기 중</strong>: {{ qw.reason }}.
+    {% if qw.until %}{{ qw.what }} 단계는 {{ fmt_time(qw.until) }} 이후에 {% if qw.what == '검증' %}이어서 합니다{% else %}시작합니다{% endif %}.{% endif %}
+    <span class="small">작업은 실패하지 않고 기다립니다. 이미 끝낸 부분은 다시 하지 않습니다.</span>
+  </div>
+  {% endif %}
 
   <ol class="stepper">
     {% for s in steps %}

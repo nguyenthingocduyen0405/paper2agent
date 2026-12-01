@@ -74,6 +74,13 @@ spec:
               value: "6"
             - name: MULTI_RUN_JUDGE    # 1: 공용 스트림으로 재시작 없이 동시 검증
               value: "1"
+            # Claude 구독 사용량(web/usage_limit.py): 이 비율 이상이면 LLM을 쓰는 새 단계를 시작하지 않고 기다린다
+            - name: CLAUDE_START_MAX_5H
+              value: "0.80"
+            - name: CLAUDE_START_MAX_7D
+              value: "0.90"
+            - name: CLAUDE_PAUSE_AT     # 이 비율 이상이거나 한도에 걸리면 judge 워커도 다시 채워질 때까지 쉰다
+              value: "0.95"
             - name: S3_BUCKET          # 비우면 S3를 쓰지 않는다
               value: "__S3_BUCKET__"
             - name: AWS_REGION

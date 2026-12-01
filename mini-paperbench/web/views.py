@@ -341,12 +341,17 @@ def summary(job: dict) -> str:
         g = job.get("gpu") or {}
         if gpu.is_active(job):
             text += f", GPU {GPU_STATUS.get(g['status'], (g['status'], ''))[0]}"
+            if g.get("quota_wait"):
+                text += " (Claude 사용 한도 대기)"
         elif g.get("exec_score"):
             e = g["exec_score"]
             text += f", 실행 검증 {e['passed']}/{e['judged']}"
         return text
     if job["status"] in ("failed", "cancelled"):
         return job.get("error", "")
+    w = job.get("quota_wait")
+    if w:
+        return "Claude 사용 한도 대기" + (f" ({fmt_time(w['until'])} 이후 다시 시작)" if w.get("until") else "")
     stage = job["stage"]
     if stage in ("prepare_wait", "prepare"):
         p = prepare_progress(job)
@@ -506,7 +511,7 @@ def gpu_view(job: dict) -> dict | None:
     view = {"status": g["status"], "label": label, "cls": cls, "n": g.get("n"), "error": g.get("error"),
             "minutes": g.get("minutes"), "tier": g.get("tier"), "active": gpu.is_active(job),
             "can_cancel": g["status"] in ("queued", "running") and not g.get("cancel_requested"),
-            "can_rerun": not gpu.runnable(job), "requested_by": g.get("requested_by"),
+            "can_rerun": not gpu.runnable(job), "requested_by": g.get("requested_by"), "quota_wait": g.get("quota_wait"),
             "elapsed": fmt_duration((g.get("finished_at") or time.time()) - g["requested_at"]) if g.get("requested_at") else ""}
     if g["status"] == "running":
         try:

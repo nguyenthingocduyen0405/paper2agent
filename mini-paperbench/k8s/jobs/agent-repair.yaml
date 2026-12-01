@@ -6,7 +6,7 @@ metadata:
   name: __NAME__
   namespace: paperbench
 spec:
-  backoffLimit: 0   # 반쯤 고친 상태에서 다시 시작하지 않는다(웹이 되돌리고 첫 결과로 마친다)
+  backoffLimit: 0   # 반쯤 고친 상태에서 다시 시작하지 않는다(웹이 되돌린다. 사용 한도면 웹이 이 바퀴를 처음부터 다시 맡긴다)
   activeDeadlineSeconds: 3600
   ttlSecondsAfterFinished: 3600
   template:

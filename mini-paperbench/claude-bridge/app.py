@@ -19,6 +19,10 @@ own experiments only: do not expose it to other users.
                         and callers put whole papers and submissions there so
                         that Claude's prompt cache can reuse them
     stream=true       → SSE chunks: text deltas, then tool_calls, then [DONE]
+    subscription use  → every Claude Code run reports how much of the subscription's
+                        5-hour and 7-day limits is used; the latest report is served at
+                        GET /v1/usage (the web holds back new work near the limit), and a
+                        429 for the limit carries the time it resets ("resets_at=<unix>")
 """
 
 from __future__ import annotations
@@ -37,6 +41,8 @@ from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
     HookMatcher,
+    RateLimitEvent,
+    RateLimitInfo,
     ResultMessage,
     StreamEvent,
     ToolUseBlock,
@@ -70,6 +76,33 @@ BRIDGE_NOTE = (
     "returned. To call a tool now, use the real tool-use mechanism (never write a tool call as text). "
     "Reply only with your next assistant turn."
 )
+
+# Latest subscription usage reported by Claude Code (RateLimitEvent, sent at the start of every run).
+# Kept in memory: after a restart it is unknown until the next run, and callers treat unknown as "go ahead".
+USAGE: dict[str, Any] = {"updated_at": None, "status": None, "windows": {}, "limited_at": None}
+
+
+def record_usage(info: RateLimitInfo, now: float | None = None) -> None:
+    """Keep the usage of every window in the report (five_hour, seven_day, ...): used share, reset time, status."""
+    raw = info.raw or {}
+    windows = {}
+    for name, w in (raw.get("unifiedWindows") or {}).items():
+        if isinstance(w, dict):
+            windows[name] = {"utilization": w.get("utilization"), "resets_at": w.get("resetsAt"), "status": w.get("status")}
+    if not windows and info.rate_limit_type:  # older reports name only the window that applies
+        windows[info.rate_limit_type] = {"utilization": info.utilization, "resets_at": info.resets_at, "status": info.status}
+    USAGE.update(updated_at=now or time.time(), status=info.status, windows=windows or USAGE["windows"])
+    if info.status == "rejected":
+        USAGE["limited_at"] = USAGE["updated_at"]
+
+
+def limit_resets_at(info: RateLimitInfo | None = None) -> int | None:
+    """When the limit that was hit resets: the run's own report, else the latest rejected window."""
+    if info is not None and info.status == "rejected" and info.resets_at:
+        return int(info.resets_at)
+    times = [w.get("resets_at") for w in USAGE["windows"].values() if w.get("status") == "rejected" and w.get("resets_at")]
+    return int(max(times)) if times else None
+
 
 app = FastAPI(title="claude-bridge")
 
@@ -208,8 +241,12 @@ async def run_claude(body: dict) -> AsyncIterator[tuple[str, Any]]:
 async def _stream(prompt: str, options: ClaudeAgentOptions, schema: dict | None) -> AsyncIterator[tuple[str, Any]]:
     calls: list[dict] = []
     seen: set[str] = set()
+    limit: RateLimitInfo | None = None
     async for msg in query(prompt=prompt, options=options):
-        if isinstance(msg, StreamEvent):
+        if isinstance(msg, RateLimitEvent):
+            limit = msg.rate_limit_info
+            record_usage(limit)
+        elif isinstance(msg, StreamEvent):
             ev = msg.event
             if schema:
                 continue  # the answer is the validated object on the result, not the streamed text
@@ -217,7 +254,13 @@ async def _stream(prompt: str, options: ClaudeAgentOptions, schema: dict | None)
                 yield "text", ev["delta"]["text"]
         elif isinstance(msg, AssistantMessage):
             if msg.error:
-                raise BridgeError(*_error_status(msg.error))
+                status, message, kind = _error_status(msg.error)
+                if msg.error == "rate_limit":
+                    USAGE["limited_at"] = time.time()
+                    reset = limit_resets_at(limit)
+                    if reset:  # callers wait until then (agent/llm.py, judge/judge.py read it from the message)
+                        message += f" (resets_at={reset})"
+                raise BridgeError(status, message, kind)
             for block in msg.content:
                 if isinstance(block, ToolUseBlock) and block.name == "StructuredOutput":
                     continue
@@ -285,6 +328,12 @@ def _openai_tool_calls(calls: list[dict]) -> list[dict]:
 @app.get("/health")
 async def health() -> dict:
     return {"ok": True, "model": DEFAULT_MODEL, "token": bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))}
+
+
+@app.get("/v1/usage")
+async def usage() -> dict:
+    """Latest subscription usage per window (no Claude run; shares and reset times only, so no API key needed)."""
+    return {**USAGE, "now": time.time()}
 
 
 @app.get("/v1/models")

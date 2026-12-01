@@ -12,6 +12,10 @@
   예전 공용 스트림(pb:global:tasks)에 남은 메시지도 처리한다.
 - RUN_ID=<run>: 기존 단일 run 모드(scripts/k8s_run.sh, k8s_bench.sh와 호환).
 
+Claude 구독 사용 한도: 채점하다 한도에 걸리면 run을 멈추지 않는다. 그 항목을 새 메시지로 다시 넣고(배달 횟수가 쌓여
+실패로 끝나지 않게), 한도가 풀리는 시각까지 모든 워커가 새 항목을 가져가지 않는다(judge/common.py의 LLM_PAUSE_KEY).
+웹도 사용량이 멈춤 기준을 넘으면 같은 키를 적는다. 풀리면 남은 항목을 이어서 채점한다.
+
 프롬프트 캐시: 같은 run의 같은 종류 리프는 system 메시지(논문 + 제출물)가 같아서 캐시를 같이 쓴다(judge/judge.py).
 워커 여러 개가 run의 첫 리프들을 한꺼번에 채점하면 아무도 캐시를 못 읽고 모두 처음부터 읽는다. 그래서 run·종류마다
 한 워커가 먼저 하나를 채점해 캐시를 채우고, 다른 워커는 그동안(최대 WARM_WAIT_SEC) 기다린다.
@@ -33,8 +37,8 @@ from pathlib import Path
 from redis.exceptions import ResponseError
 
 from judge.common import (ACTIVE_RUNS, CLAIM_IDLE_SEC, GLOBAL_STREAM, GROUP, MAX_DELIVERIES,
-                          MULTI_RUN_IDS, RATE_LIMIT_RPM, RATE_LIMIT_TPM, connect, k)
-from judge.judge import is_fatal_llm_error, judge_leaf, read_submission
+                          MULTI_RUN_IDS, RATE_LIMIT_RPM, RATE_LIMIT_TPM, connect, k, llm_paused_until, pause_llm)
+from judge.judge import is_fatal_llm_error, is_quota_error, judge_leaf, quota_resets_at, read_submission
 from judge.ratelimit import RateLimiter
 
 MAX_RUN_CACHE = 16
@@ -47,6 +51,24 @@ WARM_WAIT_SEC = float(os.environ.get("WARM_WAIT_SEC", str(min(120.0, CLAIM_IDLE_
 WARM_POLL_SEC = 2.0
 WARM_TTL_SEC = 3600  # '캐시를 채웠다' 표시를 남겨 두는 시간. 같은 run을 계속 채점하는 동안은 캐시도 살아 있다
 CRITERION_TOKENS = 2_000  # 리프마다 바뀌는 부분(기준 + 채점 지시)의 대략적인 토큰 수
+# 한도에 걸렸는데 풀리는 시각을 모를 때 쉬는 시간(초). 쉬는 동안 이 간격 이하로 깨어 키를 다시 본다
+QUOTA_RETRY_SEC = float(os.environ.get("QUOTA_RETRY_SEC", "600"))
+PAUSE_POLL_SEC = 15.0
+
+
+def wait_while_paused(r, consumer: str, state: dict) -> bool:
+    """LLM 호출을 쉬는 중이면 조금 기다리고 True(이번 반복에는 항목을 가져가지 않는다)."""
+    until = llm_paused_until(r)
+    if until is None:
+        if state.pop("paused", None):
+            print(f"[{consumer}] Claude usage limit wait is over; resuming", flush=True)
+        return False
+    if not state.get("paused"):
+        print(f"[{consumer}] Claude usage limit: not taking items until {time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}",
+              flush=True)
+        state["paused"] = True
+    time.sleep(max(1.0, min(PAUSE_POLL_SEC, until - time.time())))
+    return True
 
 
 def wait_for_run(r, run: str, poll_sec: float = 5.0) -> None:
@@ -182,6 +204,15 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
     except Exception as e:  # ACK하지 않는다 → CLAIM_IDLE_SEC 뒤 다른 워커(또는 자신)가 다시 가져간다
         if warming:
             warm_done(r, run, category, ok=False, consumer=consumer)
+        if is_quota_error(e):
+            # 사용 한도: 실패가 아니다. 모든 워커를 쉬게 하고, 이 항목은 새 메시지로 다시 넣어 풀린 뒤 채점한다
+            until = quota_resets_at(e) or time.time() + QUOTA_RETRY_SEC
+            pause_llm(r, until, f"{type(e).__name__}: {str(e)[:200]}")
+            r.xadd(stream, fields)
+            ack_and_trim()
+            log(f"usage limit on {leaf_id[:8]}; requeued, all workers wait until "
+                f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}")
+            return
         r.incr(k(run, "failures"))
         log(f"error on {leaf_id[:8]}: {type(e).__name__}: {str(e)[:200]}")
         if is_fatal_llm_error(e):
@@ -288,6 +319,8 @@ def multi_step(r, consumer: str, limiter: RateLimiter, cache: collections.Ordere
     if not state.get("group_ready"):
         _ensure_group(r, GLOBAL_STREAM)
         state["group_ready"] = True
+    if wait_while_paused(r, consumer, state):
+        return False
     now = time.time()
     if now - state.get("last_reclaim", 0.0) >= RECLAIM_EVERY_SEC:
         state["last_reclaim"] = now
@@ -349,7 +382,10 @@ def main() -> None:
     print(f"[{consumer}] started", flush=True)
     total = int(r.get(k(run, "total")))
     idle_logged = False
+    pause_state: dict = {}
     while True:
+        if wait_while_paused(r, consumer, pause_state):
+            continue
         if r.exists(k(run, "aborted")):
             print(f"[{consumer}] run aborted: {r.get(k(run, 'aborted'))}", flush=True)
             sys.exit(3)

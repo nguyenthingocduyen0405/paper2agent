@@ -29,7 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.exc import DBAPIError, OperationalError
 
-from web import admin, auth, blob, db, gpu, orchestrator, records, stats, store, views
+from web import admin, auth, blob, db, gpu, orchestrator, records, stats, store, usage_limit, views
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("web")
@@ -426,7 +426,17 @@ def _new_form(request: Request, errors: list[str] | None = None, form: dict | No
     admin = _user(request)["role"] == "admin"
     return _render(request, "new.html", {
         "library": store.library() if admin else [], "submissions": store.submissions() if admin else [],
-        "errors": errors or [], "form": form or {}, "admin": admin, "quota": _quota(_user(request))}, status)
+        "errors": errors or [], "form": form or {}, "admin": admin, "quota": _quota(_user(request)),
+        "claude": _claude_usage()}, status)
+
+
+def _claude_usage() -> dict | None:
+    """새 작업이 바로 시작하지 못할 만큼 Claude 사용량이 많으면 그 판단(web/usage_limit.py), 아니면 None."""
+    try:
+        g = usage_limit.snapshot(orchestrator.redis())
+    except Exception:
+        return None
+    return None if g["start"] else g
 
 
 def _kst_midnight() -> float:

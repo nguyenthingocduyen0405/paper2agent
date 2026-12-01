@@ -15,7 +15,7 @@ from pathlib import Path
 from sqlalchemy import case, delete, func, select
 
 from judge.common import k
-from web import blob, db, gpu, k8s, orchestrator, store
+from web import blob, db, gpu, k8s, orchestrator, store, usage_limit
 
 log = logging.getLogger("admin")
 LAB_SESSION_SEC = 4 * 3600  # AWS Academy Learner Lab 한 번의 세션
@@ -201,6 +201,7 @@ def _llm() -> dict:
                             .order_by(j.c.updated_at.desc())).all()
     limited = [(d.id, d.updated_at) for d in docs if "사용 한도" in (d.doc or "")]
     out["limited"] = [{"id": i, "at": t} for i, t in limited[:5]]
+    out["claude"] = usage_limit.snapshot(orchestrator.redis())
     return out
 
 

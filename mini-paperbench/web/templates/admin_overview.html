@@ -77,6 +77,25 @@
         </tbody>
       </table>
       <p class="small muted mt-s">그 시간 안에 움직인 작업의 호출을 더했습니다. Claude 구독 한도는 5시간 단위로 다시 채워집니다.</p>
+      {% set c = l.claude %}
+      <h3 class="mt">Claude 구독 사용량</h3>
+      {% if c.known %}
+      <table class="list small">
+        <thead><tr><th>창</th><th>사용</th><th>다시 채워지는 시각</th><th>새 단계 시작 기준</th></tr></thead>
+        <tbody>
+          {% for name, w in c.windows.items() %}
+          <tr><td>{{ w.label }}</td>
+            <td>{% if w.status == 'rejected' %}한도에 걸림{% elif w.utilization is not none %}{{ (100 * w.utilization)|round|int }}%{% else %}-{% endif %}</td>
+            <td>{{ fmt_time(w.resets_at) or '-' }}</td><td>{{ (100 * w.start_max)|round|int }}% 미만</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      <p class="small muted mt-s">claude-bridge가 마지막으로 받은 값입니다({{ fmt_time(c.updated_at) }}). 사용량이 {{ (100 * c.pause_at)|round|int }}% 이상이거나 한도에 걸리면 judge 워커도 다시 채워질 때까지 쉽니다.</p>
+      {% else %}
+      <p class="small muted">아직 사용량을 받지 못했습니다(claude-bridge가 다시 뜬 뒤 첫 호출 전). 받기 전에는 작업을 막지 않습니다.</p>
+      {% endif %}
+      {% if not c.start %}<div class="alert warn small">{{ c.reason }}. 새 단계는 {{ fmt_time(c.until) }} 이후에 시작합니다.</div>{% endif %}
+      {% if c.paused_until %}<div class="alert warn small">judge 워커가 {{ fmt_time(c.paused_until) }}까지 쉬는 중입니다{% if c.pause_reason %} ({{ c.pause_reason }}){% endif %}.</div>{% endif %}
       {% if l.limited %}<div class="alert warn small">최근 24시간에 사용 한도로 멈춘 작업: {% for x in l.limited %}<a href="/jobs/{{ x.id }}">{{ x.id }}</a> {% endfor %}</div>{% endif %}
       {% endif %}
     </div>
