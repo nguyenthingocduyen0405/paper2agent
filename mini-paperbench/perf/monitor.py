@@ -65,8 +65,11 @@ print(json.dumps({"stages": {s: n for s, n in rows}, "conns": conns}))
 
 def job_stats(web: str) -> tuple[dict, float | str]:
     if SQLITE.exists():
-        with sqlite3.connect(f"file:{SQLITE}?mode=ro", uri=True, timeout=5) as c:
-            rows = c.execute("select stage, count(*) from jobs where status='running' group by stage").fetchall()
+        try:  # 웹이 쓰는 순간(WAL 파일)에는 읽기만 하는 연결도 실패할 수 있다: 이번 표본은 비우고 다음에 다시 읽는다
+            with sqlite3.connect(f"file:{SQLITE}?mode=ro", uri=True, timeout=5) as c:
+                rows = c.execute("select stage, count(*) from jobs where status='running' group by stage").fetchall()
+        except (sqlite3.Error, OSError):
+            return {}, ""
         return dict(rows), ""
     out = kc("-n", NS, "exec", web, "--", "python", "-c", JOBS_PY)
     try:
