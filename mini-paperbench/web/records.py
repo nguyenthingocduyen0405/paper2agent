@@ -273,11 +273,12 @@ def _read_jsonl(path: Path) -> list[dict]:
     return out
 
 
-def ingest_calls(job: dict, stage: str, path: Path) -> int:
+def ingest_calls(job: dict, stage: str, path: Path | list[Path]) -> int:
+    paths = path if isinstance(path, list) else [path]
     rows = [{"job_id": job["id"], "stage": stage, "step": str(c.get("step", ""))[:32], "model": job.get("llm_model"),
              "calls": 1, "input_tokens": int(c.get("input_tokens") or 0), "cached_tokens": int(c.get("cached_tokens") or 0),
              "output_tokens": int(c.get("output_tokens") or 0), "sec": c.get("sec"),
-             "finish_reason": c.get("finish_reason")} for c in _read_jsonl(path)]
+             "finish_reason": c.get("finish_reason")} for p in paths for c in _read_jsonl(p)]
     with db.engine().begin() as conn:
         conn.execute(delete(db.llm_calls).where(db.llm_calls.c.job_id == job["id"], db.llm_calls.c.stage == stage))
         if rows:
@@ -285,8 +286,13 @@ def ingest_calls(job: dict, stage: str, path: Path) -> int:
     return len(rows)
 
 
-def ingest_results(job: dict, run: str | None = None, stage: str = "judge") -> int:
-    """검증 결과(results/<run>.json)를 item_scores와 llm_calls에 옮긴다. 코드 검증(judge)과 실행 검증(exec_judge)이 같은 함수를 쓴다."""
+def _sec(v: dict) -> float | None:
+    return round(v["finished_at"] - v["started_at"], 2) if v.get("finished_at") and v.get("started_at") else None
+
+
+def ingest_results(job: dict, run: str | None = None, stage: str = "judge", call_runs: list[str] | None = None) -> int:
+    """검증 결과(results/<run>.json)를 item_scores와 llm_calls에 옮긴다. 코드 검증(judge)과 실행 검증(exec_judge)이 같은 함수를 쓴다.
+    call_runs: 호출 기록을 가져올 run들(자동 수정을 여러 바퀴 돌면 바퀴마다 재검증한 run). 없으면 run 하나."""
     path = store.RESULTS / f"{run or job['judge_run']}.json"
     if not path.is_file():
         return 0
@@ -294,16 +300,18 @@ def ingest_results(job: dict, run: str | None = None, stage: str = "judge") -> i
     model = "mock" if job.get("mock") else job.get("llm_model")
     scores, calls = [], []
     for lid, v in leaves.items():
-        sec = round(v["finished_at"] - v["started_at"], 2) if v.get("finished_at") and v.get("started_at") else None
         err = v.get("error")
         scores.append({"job_id": job["id"], "leaf_id": lid[:128], "category": v.get("category"),
-                       "score": None if err else v.get("score"), "reason": v.get("reason"), "error": err, "sec": sec})
-        u = v.get("usage") or {}
-        if u:
-            calls.append({"job_id": job["id"], "stage": stage, "step": lid[:32], "model": model,
-                          "calls": int(u.get("calls") or 1), "input_tokens": int(u.get("input_tokens") or 0),
-                          "cached_tokens": int(u.get("cached_tokens") or 0),
-                          "output_tokens": int(u.get("output_tokens") or 0), "sec": sec, "finish_reason": None})
+                       "score": None if err else v.get("score"), "reason": v.get("reason"), "error": err, "sec": _sec(v)})
+    for r in call_runs or [run or job["judge_run"]]:
+        rp = store.RESULTS / f"{r}.json"
+        for lid, v in (json.loads(rp.read_text()).get("leaves", {}) if rp.is_file() else {}).items():
+            u = v.get("usage") or {}
+            if u:
+                calls.append({"job_id": job["id"], "stage": stage, "step": lid[:32], "model": model,
+                              "calls": int(u.get("calls") or 1), "input_tokens": int(u.get("input_tokens") or 0),
+                              "cached_tokens": int(u.get("cached_tokens") or 0),
+                              "output_tokens": int(u.get("output_tokens") or 0), "sec": _sec(v), "finish_reason": None})
     with db.engine().begin() as conn:
         ids = [x["leaf_id"] for x in scores]
         if ids:
@@ -376,14 +384,28 @@ def after_judge(job: dict) -> None:
     _safe(lambda: ingest_results(job), "results", job)
 
 
+def repair_dir(job: dict, k: int) -> Path:
+    """k번째 수정 바퀴의 기록 폴더. 첫 바퀴는 예전과 같은 repair/, 그 뒤는 repair/round<k>/."""
+    return agent_dir(job) / "repair" if k <= 1 else agent_dir(job) / "repair" / f"round{k}"
+
+
+def repair_rounds(job: dict) -> int:
+    """지금까지 시작한 수정 바퀴 수."""
+    rep = job.get("repair") or {}
+    return int(rep.get("round") or 1) if rep else 0
+
+
 def after_repair(job: dict) -> None:
-    """자동 수정이 끝났다: 수정에 쓴 LLM 호출을 남긴다."""
-    _safe(lambda: ingest_calls(job, "repair", agent_dir(job) / "repair" / "calls.jsonl"), "repair calls", job)
+    """자동 수정 한 바퀴가 끝났다: 지금까지 모든 바퀴에서 수정에 쓴 LLM 호출을 남긴다."""
+    paths = [repair_dir(job, k) / "calls.jsonl" for k in range(1, repair_rounds(job) + 1)]
+    _safe(lambda: ingest_calls(job, "repair", paths), "repair calls", job)
 
 
 def after_rejudge(job: dict) -> None:
-    """고친 코드의 재검증이 끝났다: 항목 점수를 최종 결과로 바꾸고, 재검증 호출은 따로 남긴다."""
-    _safe(lambda: ingest_results(job, stage="rejudge"), "rejudge results", job)
+    """고친 코드의 재검증이 끝났다(또는 앞 바퀴로 되돌렸다): 항목 점수를 지금 결과(judge_run)로 바꾸고,
+    모든 바퀴의 재검증 호출을 남긴다."""
+    runs = [r["run"] for r in (job.get("repair") or {}).get("rounds") or []]
+    _safe(lambda: ingest_results(job, stage="rejudge", call_runs=runs), "rejudge results", job)
 
 
 def gpu_dir(job: dict) -> Path:
@@ -462,8 +484,10 @@ def archive(job: dict) -> bool:
         rep = job.get("repair") or {}
         if rep.get("first_run") and rep["first_run"] != job["judge_run"]:
             _put_if(store.RESULTS / f"{rep['first_run']}.json", pre + "results_before_repair.json", "application/json")
-        for name in REPAIR_FILES:
-            _put_if(agent_dir(job) / "repair" / name, pre + f"agent/repair/{name}")
+        for kk in range(1, repair_rounds(job) + 1):
+            sub_key = "agent/repair/" + (f"round{kk}/" if kk > 1 else "")
+            for name in REPAIR_FILES:
+                _put_if(repair_dir(job, kk) / name, pre + sub_key + name)
         paper_dir = Path(job.get("paper_dir", ""))
         if job.get("paper_dir") and paper_dir.resolve().is_relative_to(store.JOBS_DIR.resolve()):
             for name in ("paper.md", "rubric.json", "meta.json", "addendum.md", "prepare/calls.jsonl"):
@@ -579,10 +603,12 @@ def ensure_local(job: dict) -> list[str]:
                 if not p.is_file() and blob.get_file(pre + "results_before_repair.json", p):
                     restored.append("results before repair")
             if rep.get("finished_at"):
-                for name in REPAIR_FILES:
-                    p = agent_dir(job) / "repair" / name
-                    if not p.is_file() and blob.get_file(pre + f"agent/repair/{name}", p):
-                        restored.append(f"repair/{name}")
+                for kk in range(1, repair_rounds(job) + 1):
+                    sub_key = "repair/" + (f"round{kk}/" if kk > 1 else "")
+                    for name in REPAIR_FILES:
+                        p = repair_dir(job, kk) / name
+                        if not p.is_file() and blob.get_file(pre + "agent/" + sub_key + name, p):
+                            restored.append(sub_key + name)
         g = job.get("gpu") or {}
         # 진행 중인 실행은 되살리지 않는다(지금 Job이 쓰고 있는 파일이다). 끝난 실행만
         if g.get("result") and g.get("status") in ("done", "failed", "cancelled") \

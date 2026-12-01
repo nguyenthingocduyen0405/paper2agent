@@ -10,7 +10,7 @@ from pathlib import Path
 
 from judge.common import k
 from judge.rubric import load_leaves
-from web import gpu, k8s, orchestrator, scoring, store
+from web import gpu, k8s, orchestrator, records, scoring, store
 
 KST = timezone(timedelta(hours=9))
 AGENT_CALL_LIMIT = 50  # agent/llm.py의 MAX_CALLS
@@ -261,20 +261,53 @@ def _leaves(path: Path) -> dict:
         return {}
 
 
+def _repair_summaries(job: dict) -> list[tuple[int, dict]]:
+    out = []
+    for k in range(1, records.repair_rounds(job) + 1):
+        try:
+            out.append((k, json.loads((records.repair_dir(job, k) / "summary.json").read_text())))
+        except (OSError, ValueError):
+            out.append((k, {}))
+    return out
+
+
+def repair_diff(job: dict) -> str:
+    """남긴 코드에 들어간 바퀴들의 바뀐 내용(바퀴마다 그 바퀴를 시작할 때 코드와 비교한 diff)."""
+    rep = job.get("repair") or {}
+    kept = rep.get("kept")
+    parts = []
+    for k, _ in _repair_summaries(job):
+        if kept is not None and k > kept:
+            break
+        path = records.repair_dir(job, k) / "changes.diff"
+        text = path.read_text(errors="replace") if path.is_file() else ""
+        if text.strip():
+            parts.append((f"# {k}번째 수정\n" if records.repair_rounds(job) > 1 else "") + text)
+    return "\n".join(parts)
+
+
 def repair_view(job: dict) -> dict | None:
-    """검증 결과로 코드를 고친 과정: 첫 검증과 재검증 점수, 고친 파일, 항목별 변화, 고칠 수 없다고 본 항목."""
+    """검증 결과로 코드를 고친 과정: 바퀴마다 다시 검증한 점수, 고친 파일, 항목별 변화, 고칠 수 없다고 본 항목."""
     rep = job.get("repair")
     if not rep:
         return None
-    d = store.DATA / "agent_runs" / job["id"] / "repair"
-    try:
-        s = json.loads((d / "summary.json").read_text())
-    except (OSError, ValueError):
-        s = {}
+    sums = _repair_summaries(job)
+    kept = rep.get("kept")  # 점수가 내려가거나 오류가 나서 되돌렸으면 남긴 마지막 바퀴(0이면 고치기 전 코드)
+    used = [(k, s) for k, s in sums if kept is None or k <= kept]
+    last = sums[-1][1] if sums else {}
+    usage = {key: sum((s.get("usage") or {}).get(key, 0) for _, s in sums) for key in ("calls", "input_tokens", "output_tokens", "sec")}
+    rounds = [{"round": r["round"], "passed": r["score"].get("passed"), "judged": r["score"].get("judged"),
+               "pct": scoring.pct(r["score"]), "kept": kept is None or r["round"] <= kept} for r in rep.get("rounds") or []]
     out = {"before": rep.get("before") or {}, "after": rep.get("after"), "undone": rep.get("undone"),
-           "error": rep.get("error"), "changed": s.get("changed_files") or rep.get("changed") or [],
-           "fixes": s.get("fixes") or [], "not_fixable": s.get("not_fixable") or [], "reverted": s.get("reverted") or [],
-           "usage": s.get("usage"), "state": "done"}
+           "error": rep.get("error"), "changed": sorted({p for _, s in used for p in s.get("changed_files") or []})
+           or (rep.get("changed") if kept is None else []) or [],
+           "fixes": [{**f, "round": k} for k, s in used for f in s.get("fixes") or []],
+           "not_fixable": last.get("not_fixable") or [], "reverted": [p for _, s in used for p in s.get("reverted") or []],
+           "usage": usage, "state": "done", "round": records.repair_rounds(job), "rounds": rounds, "kept": kept,
+           "note": rep.get("note") if kept is not None else None,
+           "before_pct": scoring.pct(rep.get("before"))}
+    current = rep["rounds"][-1]["score"] if rep.get("rounds") else (rep.get("before") or {})
+    out["failed_now"] = (current.get("judged") or 0) - (current.get("passed") or 0)
     if job["status"] == "running":
         out["state"] = "rejudging" if rep.get("rejudge") else "repairing"
     elif rep.get("undone"):
@@ -288,9 +321,8 @@ def repair_view(job: dict) -> dict | None:
         pairs = [((before.get(lid) or {}).get("score"), v.get("score")) for lid, v in after.items()]
         out.update(fixed=sum(1 for p in pairs if p == (0, 1)), broke=sum(1 for p in pairs if p == (1, 0)),
                    still=sum(1 for p in pairs if p == (0, 0)))
-    diff_path = d / "changes.diff"
-    if diff_path.is_file() and not rep.get("undone"):
-        text = diff_path.read_text(errors="replace")
+    text = "" if rep.get("undone") else repair_diff(job)
+    if text:
         out["diff"] = text[:REPAIR_DIFF_MAX] + ("\n... (생략)" if len(text) > REPAIR_DIFF_MAX else "")
     return out
 
@@ -325,8 +357,10 @@ def summary(job: dict) -> str:
         cur = next((s for s in a["steps"] if s["state"] == "current"), None) if a else None
         return f"{cur['code']} {cur['label']} {cur['detail']}".strip() if cur else "코드 작성 중"
     if stage in ("repair_wait", "repair"):
-        b = (job.get("repair") or {}).get("before") or {}
-        return f"미충족 {(b.get('judged') or 0) - (b.get('passed') or 0)}개 고치는 중"
+        rep = job.get("repair") or {}
+        b = rep["rounds"][-1]["score"] if rep.get("rounds") else (rep.get("before") or {})
+        k = records.repair_rounds(job)
+        return f"미충족 {(b.get('judged') or 0) - (b.get('passed') or 0)}개 고치는 중" + (f" ({k}번째)" if k > 1 else "")
     if stage == "judge":
         j = judge_progress(job)
         again = "다시 " if (job.get("repair") or {}).get("rejudge") else ""
@@ -557,9 +591,9 @@ def bundle_zip(job: dict) -> bytes | None:
         rubric = Path(job["paper_dir"]) / "rubric.json"
         if rubric.is_file():
             z.write(rubric, root / "PAPERAGENT_RUBRIC.json")
-        diff = store.DATA / "agent_runs" / job["id"] / "repair" / "changes.diff"
-        if (job.get("repair") or {}).get("after") and diff.is_file():
-            z.write(diff, root / "PAPERAGENT_REPAIR.diff")
+        diff = repair_diff(job) if (job.get("repair") or {}).get("after") else ""
+        if diff:
+            z.writestr(str(root / "PAPERAGENT_REPAIR.diff"), diff)
         g = job.get("gpu") or {}
         if g.get("result"):
             run_root = root / "PAPERAGENT_GPU_RUN"
@@ -739,7 +773,9 @@ def report_md(job: dict) -> str | None:
     how = "기존 제출물을" if job.get("skip_agent") else "PaperAgent가 논문만 읽고 작성한 코드를"
     method = f"{how} LLM 검증기가 항목마다 읽고 충족 여부를 판단했습니다."
     if repaired:
-        method += " 첫 검증에서 미충족인 항목과 그 이유를 근거로 코드를 한 번 고친 뒤 전체를 다시 검증했습니다."
+        n_kept = len([r for r in rv["rounds"] if r["kept"]]) or 1
+        method += (" 첫 검증에서 미충족인 항목과 그 이유를 근거로 코드를 고친 뒤 전체를 다시 검증했습니다"
+                   + (f"(고치고 다시 검증하기를 {n_kept}번)." if n_kept > 1 else "."))
     elif rv and rv["state"] == "undone":
         method += " 첫 검증 뒤 코드를 고치려 했지만 되돌리고 첫 검증 결과를 썼습니다."
     method += " 공용 GPU에서 코드를 실행해 실행 기록으로도 검증했습니다." if ran else " 코드는 실행하지 않았습니다."
@@ -820,8 +856,9 @@ def report_md(job: dict) -> str | None:
           "충족률에는 충족만 셉니다(부분 충족은 충족으로 세지 않음). "
           "항목마다 판단 이유를 남겼습니다. 이 단계에서는 코드를 실행하지 않습니다."]
     if rv and rv["state"] != "nothing":
-        L.append("첫 검증에서 미충족 항목이 있으면, 그 항목과 판단 이유를 근거로 코드를 한 번 고친 뒤 모든 항목을 처음부터 "
-                 "다시 검증합니다. 다시 검증할 때도 같은 검증기를 씁니다.")
+        L.append("첫 검증에서 미충족 항목이 있으면, 그 항목과 판단 이유를 근거로 코드를 고친 뒤 모든 항목을 처음부터 "
+                 f"다시 검증합니다. 점수가 올랐고 미충족 항목이 남았으면 최대 {orchestrator.MAX_REPAIR_ROUNDS}번까지 되풀이하고, "
+                 "점수가 내려간 수정은 되돌립니다. 다시 검증할 때도 같은 검증기를 씁니다.")
     L += ["", "### 3.3 실행 환경과 사용법", "",
           "1. 압축을 풀고 README.md를 읽습니다.",
           "2. 터미널에서 `bash reproduce.sh`를 실행합니다. 필요한 패키지는 requirements.txt에 있습니다.",
@@ -864,6 +901,10 @@ def report_md(job: dict) -> str | None:
             b = rv["before"]
             L += [f"첫 검증에서 미충족이던 {rv['failed_before']}개 항목과 검증기가 적은 이유를 근거로 코드를 고치고, "
                   "모든 항목을 처음부터 다시 검증했습니다.", ""]
+            if len(rv["rounds"]) > 1 or rv["kept"] is not None:
+                L += _table(["수정", "다시 검증한 결과", "남김"],
+                            [[f"{r['round']}번째", f"충족 {r['passed']}/{r['judged']}" + (f", 점수 {r['pct']}%" if r["pct"] is not None else ""),
+                              "예" if r["kept"] else "아니요(점수가 내려가 되돌림)"] for r in rv["rounds"]]) + [""]
             L += _table(["구분", "결과"], [
                 ["충족", f"고치기 전 {b['passed']}/{b['judged']}, 고친 뒤 {rv['after']['passed']}/{rv['after']['judged']}"],
                 ["고쳐서 충족", f"{rv.get('fixed', 0)}개"],
@@ -871,7 +912,7 @@ def report_md(job: dict) -> str | None:
                 ["고치기 전에는 충족", f"{rv.get('broke', 0)}개"]])
             if rv["fixes"]:
                 L += ["", "고친 파일입니다. 바뀐 내용 전체는 PAPERAGENT_REPAIR.diff에 있습니다.", ""]
-                L += _table(["파일", "바뀐 내용"], [[f"`{f['path']}`", f["change"]] for f in rv["fixes"]])
+                L += _table(["수정", "파일", "바뀐 내용"], [[f"{f['round']}번째", f"`{f['path']}`", f["change"]] for f in rv["fixes"]])
         elif rv["state"] == "undone":
             L.append(rv["error"])
         if rv["not_fixable"]:

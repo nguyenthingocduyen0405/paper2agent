@@ -108,3 +108,76 @@ def test_failed_judge_stops_remaining_items_but_keeps_an_earlier_reason(monkeypa
     job8 = {"id": "j8", "stage": "agent", "status": "running", "judge_run": "j8", "events": []}
     orchestrator._fail(job8, "코드 작성 실패")
     assert r.get(k("j8", "aborted")) is None  # 검증 전 단계의 실패는 run을 건드리지 않는다
+
+
+def _repair_job(tmp_path, monkeypatch, k: int, rounds: list[dict]):
+    """k번째 수정 바퀴를 다시 검증하던 작업. 코드 폴더와 바퀴마다 시작할 때 코드 사본을 만든다."""
+    from web import records, store
+
+    monkeypatch.setattr(store, "DATA", tmp_path)
+    monkeypatch.setattr(orchestrator, "_expire_run", lambda run: None)
+    monkeypatch.setattr(orchestrator, "MAX_REPAIR_ROUNDS", 3)
+    calls = []
+    monkeypatch.setattr(records, "after_rejudge", lambda job: calls.append(("rejudge", job["judge_run"])))
+    monkeypatch.setattr(records, "after_judge", lambda job: calls.append(("judge", job["judge_run"])))
+    job = {"id": "j9", "stage": "analyze", "status": "running", "judge_run": f"j9r{k}", "events": [],
+           "submission_dir": str(tmp_path / "sub"),
+           "repair": {"before": {"passed": 2, "judged": 10, "errors": 0, "weighted": 0.2}, "first_run": "j9",
+                      "round": k, "rounds": rounds, "rejudge": True, "run": f"j9r{k}", "changed": ["src/a.py"]}}
+    (tmp_path / "sub").mkdir(parents=True)
+    (tmp_path / "sub" / "a.py").write_text(f"round {k}\n")
+    before = records.agent_dir(job) / "submission_before_repair"
+    before.mkdir(parents=True)
+    (before / "a.py").write_text("round 0\n")
+    for i in range(2, k + 1):
+        start = records.repair_dir(job, i) / "submission_start"
+        start.mkdir(parents=True)
+        (start / "a.py").write_text(f"round {i - 1}\n")
+    return job, calls
+
+
+def test_repair_goes_another_round_while_the_score_rises(tmp_path, monkeypatch):
+    job, calls = _repair_job(tmp_path, monkeypatch, 1, [])
+    orchestrator._after_rejudge(job, {"passed": 6, "judged": 10, "errors": 0, "weighted": 0.6})
+    assert job["stage"] == "repair_wait" and job["status"] == "running"
+    assert job["repair"]["round"] == 2 and job["repair"]["rounds"][0]["run"] == "j9r1"
+    assert orchestrator.repair_job(job).endswith("n2")  # 바퀴마다 쿠버네티스 Job 이름이 다르다
+    assert calls == [("rejudge", "j9r1")]
+
+
+def test_repair_stops_when_all_items_pass_or_no_gain(tmp_path, monkeypatch):
+    job, _ = _repair_job(tmp_path, monkeypatch, 1, [])
+    orchestrator._after_rejudge(job, {"passed": 10, "judged": 10, "errors": 0, "weighted": 1.0})
+    assert job["status"] == "done" and job["score"]["passed"] == 10 and job["repair"]["after"]["passed"] == 10
+
+    job, _ = _repair_job(tmp_path / "b", monkeypatch, 2, [
+        {"round": 1, "run": "j9r1", "score": {"passed": 6, "judged": 10, "errors": 0, "weighted": 0.6}}])
+    orchestrator._after_rejudge(job, {"passed": 6, "judged": 10, "errors": 0, "weighted": 0.6})
+    assert job["status"] == "done" and job["judge_run"] == "j9r2"  # 같으면 새 코드로 마치고 더 돌지 않는다
+
+
+def test_repair_round_that_lowers_the_score_is_undone(tmp_path, monkeypatch):
+    r1 = {"round": 1, "run": "j9r1", "score": {"passed": 6, "judged": 10, "errors": 0, "weighted": 0.6}}
+    job, calls = _repair_job(tmp_path, monkeypatch, 2, [r1])
+    orchestrator._after_rejudge(job, {"passed": 5, "judged": 10, "errors": 0, "weighted": 0.5})
+    assert job["status"] == "done"
+    assert job["judge_run"] == "j9r1" and job["score"]["passed"] == 6  # 1번째 수정 결과로 마친다
+    assert (tmp_path / "sub" / "a.py").read_text() == "round 1\n"  # 코드도 2번째 바퀴 전으로
+    assert job["repair"]["kept"] == 1 and job["repair"]["after"]["passed"] == 6
+    assert calls[-1] == ("rejudge", "j9r1")
+
+    job, calls = _repair_job(tmp_path / "c", monkeypatch, 1, [])
+    orchestrator._after_rejudge(job, {"passed": 1, "judged": 10, "errors": 0, "weighted": 0.1})
+    assert job["judge_run"] == "j9" and job["repair"]["undone"] and job["repair"]["after"] is None
+    assert (tmp_path / "c" / "sub" / "a.py").read_text() == "round 0\n"
+    assert ("judge", "j9") in calls
+
+
+def test_repair_failure_in_a_later_round_keeps_the_previous_round(tmp_path, monkeypatch):
+    r1 = {"round": 1, "run": "j9r1", "score": {"passed": 6, "judged": 10, "errors": 0, "weighted": 0.6}}
+    job, _ = _repair_job(tmp_path, monkeypatch, 2, [r1])
+    job["repair"]["rejudge"] = False
+    orchestrator._undo_repair(job, "오류 " + orchestrator._undo_text(job))
+    assert job["status"] == "done" and job["judge_run"] == "j9r1" and job["score"]["passed"] == 6
+    assert "1번째 수정 결과" in job["events"][-1]["text"]
+    assert (tmp_path / "sub" / "a.py").read_text() == "round 1\n"

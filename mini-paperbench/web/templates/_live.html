@@ -130,9 +130,15 @@
           <h2>검증 결과로 코드 고치기</h2>
           <span class="muted small">보통 3~10분 걸립니다</span>
         </div>
+        {% if repair.round > 1 %}
+        <p>{{ repair.round - 1 }}번째 수정 뒤 다시 검증한 결과 미충족 항목이 {{ repair.failed_now }}개 남아 {{ repair.round }}번째로 고치고 있습니다
+          (첫 검증 충족 {{ repair.before.passed }}/{{ repair.before.judged }}{% for r in repair.rounds %} → {{ r.passed }}/{{ r.judged }}{% endfor %}).</p>
+        {% else %}
         <p>첫 검증에서 {{ repair.before.judged }}개 중 {{ repair.before.passed }}개가 충족했습니다.
           미충족 {{ repair.failed_before }}개 항목과 judge가 적은 이유를 근거로 코드를 고치고 있습니다.</p>
-        <p class="small muted">고친 뒤에는 모든 항목을 처음부터 다시 검증합니다. 고치다 오류가 나면 고치기 전 코드와 첫 검증 결과로 마칩니다.</p>
+        {% endif %}
+        <p class="small muted">고친 뒤에는 모든 항목을 처음부터 다시 검증합니다. 점수가 오르고 미충족 항목이 남으면 다시 고치고, 점수가 내려간 수정은 되돌립니다.
+          고치다 오류가 나면 마지막으로 검증을 마친 코드와 그 결과로 마칩니다.</p>
         {% if log %}<pre class="log">{{ log }}</pre>{% endif %}
       </div>
       {% endif %}
@@ -200,15 +206,18 @@
           {% if repair.state == 'done' %}<span class="muted small">충족 {{ repair.before.passed }}/{{ repair.before.judged }} → {{ repair.after.passed }}/{{ repair.after.judged }}</span>{% endif %}
         </div>
         {% if repair.state == 'done' %}
-        <p>첫 검증에서 미충족이던 {{ repair.failed_before }}개 항목과 judge가 적은 이유를 근거로 코드를 고치고, 모든 항목을 처음부터 다시 검증했습니다.</p>
+        <p>첫 검증에서 미충족이던 {{ repair.failed_before }}개 항목과 judge가 적은 이유를 근거로 코드를 고치고, 모든 항목을 처음부터 다시 검증했습니다.
+          {% if repair.rounds|length > 1 %}고치고 다시 검증하기를 {{ repair.rounds|length }}번 했습니다
+          (충족 {{ repair.before.passed }}/{{ repair.before.judged }}{% for r in repair.rounds %} → {{ r.passed }}/{{ r.judged }}{% if not r.kept %}(되돌림){% endif %}{% endfor %}).{% endif %}</p>
         <div class="chips">
           <span class="badge ok">고쳐서 충족 {{ repair.fixed }}</span>
           <span class="badge bad">여전히 미충족 {{ repair.still }}</span>
           {% if repair.broke %}<span class="badge wait">고친 뒤 미충족으로 바뀜 {{ repair.broke }}</span>{% endif %}
         </div>
+        {% if repair.note %}<p class="small muted">{{ repair.note }}</p>{% endif %}
         <h3 class="mt">고친 파일</h3>
         <ul class="small">
-          {% for f in repair.fixes %}<li><code>{{ f.path }}</code>{% if f.new_file %} (새 파일){% endif %}: {{ f.change }}</li>{% endfor %}
+          {% for f in repair.fixes %}<li>{% if repair.rounds|length > 1 %}<span class="muted">{{ f.round }}번째</span> {% endif %}<code>{{ f.path }}</code>{% if f.new_file %} (새 파일){% endif %}: {{ f.change }}</li>{% endfor %}
         </ul>
         {% if repair.diff %}<details><summary class="small">바뀐 내용 보기 (diff)</summary><pre class="log tall">{{ repair.diff }}</pre></details>{% endif %}
         {% elif repair.state == 'undone' %}

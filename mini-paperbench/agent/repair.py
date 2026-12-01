@@ -9,10 +9,12 @@ RePro(arXiv 2508.16671)의 한 바퀴와 같은 구조다: 검증 결과 전체�
    블록이 파일과 맞지 않으면 그 파일만 에이전트의 P3처럼 전체를 다시 쓴다. 새 파일은 전체를 쓴다.
    고칠 수 있는 파일: src/ 아래 .py, README.md, reproduce.sh, requirements.txt. 최대 MAX_REPAIR_FILES개.
 3. 점검: py_compile. 문법 오류가 나면 오류를 알려 주고 한 번 다시 쓴다. 그래도 안 되면 원래 파일로 되돌린다.
-처음 코드는 <run>/submission_before_repair/에 남기고, 바뀐 내용은 <run>/repair/changes.diff에 적는다.
-결과: <run>/repair/summary.json, plan.json, calls.jsonl
+웹은 다시 검증한 점수가 오르고 미충족 항목이 남으면 한 바퀴 더 부른다(--round 2, 3, ...).
+처음 코드는 <run>/submission_before_repair/에 남긴다. 바퀴마다 기록 폴더(첫 바퀴 <run>/repair/, 그 뒤 <run>/repair/round<k>/)에
+그 바퀴를 시작할 때 코드(submission_start/, 점수가 내려가면 웹이 이것으로 되돌린다)와 바뀐 내용(changes.diff)을 남긴다.
+결과: <기록 폴더>/summary.json, plan.json, calls.jsonl
 
-사용: python -m agent.repair --run-id <작업 id> --paper-dir <논문 폴더> --results results/<run>.json [--category "Code Development"]
+사용: python -m agent.repair --run-id <작업 id> --paper-dir <논문 폴더> --results results/<run>.json [--category "Code Development"] [--round 2]
 """
 from __future__ import annotations
 
@@ -193,7 +195,7 @@ def repair(run_dir: Path, rep_dir: Path, before: Path, paper_dir: Path, results_
         print("no failed items", flush=True)
         return summary
     snapshot(sub, before)
-    start = rep_dir / "submission_start"  # 이 바퀴를 시작할 때 코드(바뀐 내용 diff용)
+    start = rep_dir / "submission_start"  # 이 바퀴를 시작할 때 코드(바뀐 내용 diff, 되돌리기용)
     if not start.exists():
         shutil.copytree(sub, start, ignore=shutil.ignore_patterns("__pycache__"))
 
@@ -268,7 +270,6 @@ Plan how to change the code so that it satisfies the failed items, following the
         (sub / "reproduce.sh").chmod(0o755)
 
     (rep_dir / "changes.diff").write_text(diff(start, sub, summary["changed_files"]))
-    shutil.rmtree(start, ignore_errors=True)
     calls = [json.loads(line) for line in (rep_dir / "calls.jsonl").read_text().splitlines() if line.strip()] \
         if (rep_dir / "calls.jsonl").exists() else []
     summary["usage"] = {"calls": len(calls), "input_tokens": sum(c["input_tokens"] for c in calls),
@@ -287,10 +288,11 @@ def main() -> None:
     ap.add_argument("--paper-dir", required=True)
     ap.add_argument("--results", required=True, help="첫 검증 결과 results/<run>.json")
     ap.add_argument("--category", default=None, help="검증한 항목 종류(예: Code Development). 이 종류의 미충족 항목만 고친다")
+    ap.add_argument("--round", type=int, default=1, help="몇 번째 수정 바퀴인가(기록 폴더가 바퀴마다 다르다)")
     args = ap.parse_args()
     run_dir = Path("data/agent_runs") / args.run_id
-    repair(run_dir, run_dir / "repair", run_dir / "submission_before_repair", Path(args.paper_dir),
-           Path(args.results), args.category)
+    rep_dir = run_dir / "repair" if args.round <= 1 else run_dir / "repair" / f"round{args.round}"
+    repair(run_dir, rep_dir, run_dir / "submission_before_repair", Path(args.paper_dir), Path(args.results), args.category)
 
 
 if __name__ == "__main__":
