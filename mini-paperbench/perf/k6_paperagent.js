@@ -78,14 +78,20 @@ const HEADERS = { Origin: BASE };  // 웹은 같은 출처(Origin)에서 온 POS
 function login() {
   const res = http.post(`${BASE}/login`, { username: __ENV.ADMIN_USERNAME, password: __ENV.ADMIN_PASSWORD, next: '/' },
     { headers: HEADERS, tags: { name: 'login', kind: 'login' } });
-  check(res, { 'login ok': (r) => r.status === 200 && !r.url.includes('/login') }, { kind: 'login' });
+  const ok = res.status === 200 && !(res.url || '').includes('/login');
+  check(res, { 'login ok': () => ok }, { kind: 'login' });
+  return ok;
 }
 
-let loggedIn = false;  // VU마다 따로(모듈 변수는 VU별로 있다)
+// VU마다 따로(모듈 변수는 VU별로 있다). 로그인이 실패했거나(예: 서버 재시작 중) 로그인 화면으로 돌려보내지면
+// 다음 반복에서 다시 로그인한다. 한 번 실패한 VU가 시험 끝까지 실패만 세지 않게 한다
+let loggedIn = false;
 
 function page(path, name) {
   const res = http.get(`${BASE}${path}`, { tags: { name, kind: 'page' } });
-  check(res, { [`${name} 200`]: (r) => r.status === 200 && !r.url.includes('/login') }, { kind: 'page' });
+  const ok = res.status === 200 && !(res.url || '').includes('/login');
+  check(res, { [`${name} 200`]: () => ok }, { kind: 'page' });
+  if (res.url && res.url.includes('/login')) loggedIn = false;
   return res;
 }
 
@@ -98,7 +104,7 @@ export function setup() {
 }
 
 export function browse(data) {
-  if (!loggedIn) { login(); loggedIn = true; }
+  if (!loggedIn) loggedIn = login();
   const id = data.ids[Math.floor(Math.random() * data.ids.length)];
   page('/', 'list');
   sleep(2 + Math.random() * 3);
@@ -110,12 +116,13 @@ export function browse(data) {
 }
 
 export function submit() {
-  if (!loggedIn) { login(); loggedIn = true; }
+  if (!loggedIn) loggedIn = login();
   const p = PAPERS[Math.floor(Math.random() * PAPERS.length)];
   const s = SUBS[Math.floor(Math.random() * SUBS.length)];
   const res = http.post(`${BASE}/jobs`, { library_key: `synthetic/${p}`, mock: '1',
     skip_submission: `data/synthetic/${p}/submissions/${s}` }, { headers: HEADERS, tags: { name: 'submit', kind: 'submit' } });
   const ok = res.status === 200 && /\/jobs\/w[0-9a-f]{6}/.test(res.url);
   check(res, { 'job created': () => ok }, { kind: 'submit' });
+  if (res.url && res.url.includes('/login')) loggedIn = false;
   if (ok) jobsSubmitted.add(1); else jobsRejected.add(1);
 }
