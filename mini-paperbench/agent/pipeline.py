@@ -71,8 +71,10 @@ class Agent:
         return [{"role": "system", "content": text}]
 
     def _context(self) -> list[dict]:
-        """P2 이후 호출의 공통 맥락: 분석 + 설계 + 지금까지 쓴 파일."""
-        msgs = [{"role": "user", "content": f"Your analysis of the paper:\n<analysis>\n{(self.run_dir / 'analysis.md').read_text()}\n</analysis>"}]
+        """P2 이후 호출의 공통 맥락: 분석 + 설계 + 지금까지 쓴 파일. 분석이 없으면(에이전트가 쓰지 않은 제출물을 고칠 때) 뺀다."""
+        msgs = []
+        if (self.run_dir / "analysis.md").exists():
+            msgs.append({"role": "user", "content": f"Your analysis of the paper:\n<analysis>\n{(self.run_dir / 'analysis.md').read_text()}\n</analysis>"})
         plan_path = self.run_dir / "plan.json"
         if plan_path.exists():
             msgs.append({"role": "user", "content": f"The planned files:\n<plan>\n{plan_path.read_text()}\n</plan>"})

@@ -23,6 +23,39 @@ def test_llm_merges_consecutive_user_messages():
     assert msgs[1] == {"role": "user", "content": "a"}  # 원래 목록은 바꾸지 않는다
 
 
+def test_repair_edit_blocks_apply_minimal_changes():
+    from agent.repair import EDIT_RE, apply_edits
+
+    src = "import os\n\ndef f(x):\n    return x + 1\n\ndef g(y):\n    return y * 2   \n"
+    reply = ("Here:\n```\n<<<<<<< SEARCH\ndef f(x):\n    return x + 1\n=======\ndef f(x):\n    return x + 2\n>>>>>>> REPLACE\n```\n"
+             "<<<<<<< SEARCH\ndef g(y):\n    return y * 2\n=======\ndef g(y):\n    return y * 3\n>>>>>>> REPLACE\n"
+             "<<<<<<< SEARCH\nimport os\n=======\n>>>>>>> REPLACE\n")
+    edits = EDIT_RE.findall(reply)
+    assert len(edits) == 3
+    # 줄 끝 공백만 다른 SEARCH도 한 곳이면 맞추고, 빈 REPLACE는 지운다
+    assert apply_edits(src, edits) == ("\ndef f(x):\n    return x + 2\n\ndef g(y):\n    return y * 3\n", [])
+    same, problems = apply_edits(src, [("nothere\n", "x\n"), ("    return", "r"), ("", "z")])
+    assert same == src
+    assert problems == ["block 1: SEARCH not found", "block 2: SEARCH matches 2 places", "block 3: empty SEARCH"]
+
+
+def test_repair_falls_back_to_rewrite_when_blocks_do_not_match(tmp_path: Path, monkeypatch):
+    from agent import repair
+
+    for k, v in (("LLM_BASE_URL", "http://127.0.0.1:9/v1"), ("LLM_API_KEY", "x"), ("LLM_MODEL", "m")):
+        monkeypatch.setenv(k, v)
+    agent = pipeline.Agent(tmp_path, "PAPER", None)  # 분석(analysis.md) 없이도 맥락을 만든다
+    (agent.sub / "src").mkdir()
+    (agent.sub / "src" / "a.py").write_text("x = 1\ny = 2\n")
+    replies = iter(["<<<<<<< SEARCH\ny = 2\n=======\ny = 3\n>>>>>>> REPLACE\n",
+                    "<<<<<<< SEARCH\nz = 9\n=======\nz = 0\n>>>>>>> REPLACE\n", "```python\nx = 5\n```"])
+    monkeypatch.setattr(agent.llm, "chat", lambda step, messages, **kw: next(replies))
+    assert repair.edit_file(agent, "src/a.py", "change it") == "patch"
+    assert (agent.sub / "src" / "a.py").read_text() == "x = 1\ny = 3\n"
+    assert repair.edit_file(agent, "src/a.py", "change it") == "rewrite"
+    assert (agent.sub / "src" / "a.py").read_text() == "x = 5\n"
+
+
 def test_agent_calls_share_one_system_message_with_the_paper(tmp_path: Path, monkeypatch):
     """P1~P5의 모든 호출이 같은 system(지시 + 논문 + addendum)을 쓰고, 바뀌는 부분은 user 하나에 간다(캐시)."""
     from agent.llm import merge_user_messages
