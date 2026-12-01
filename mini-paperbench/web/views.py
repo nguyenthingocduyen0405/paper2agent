@@ -448,12 +448,26 @@ def rubric_view(job: dict) -> dict | None:
             "scope_text": job.get("scope_text")}
 
 
+def safety_view(job: dict) -> dict | None:
+    """안전 점검: 만든 코드의 위험한 명령(orchestrator._scan_code)과 논문에서 AI에게 하는 지시처럼 보이는 곳(agent/prepare.py)."""
+    code = job.get("safety")
+    try:
+        paper = json.loads((Path(job["paper_dir"]) / "meta.json").read_text()).get("untrusted") or {}
+    except (OSError, ValueError, KeyError):
+        paper = {}
+    suspicious, hidden = paper.get("suspicious") or [], paper.get("hidden_removed") or []
+    if not code and not suspicious and not hidden and not paper.get("invisible_chars"):
+        return None
+    return {"code": code, "suspicious": suspicious, "hidden": hidden, "invisible": paper.get("invisible_chars") or 0,
+            "warn": bool((code or {}).get("high") or suspicious or hidden)}
+
+
 def live_context(job: dict) -> dict:
     ctx = {"job": job, "steps": steps(job), "prep": prepare_progress(job), "rubric": rubric_view(job),
            "agent": agent_progress(job),
            "judge": judge_progress(job), "res": results(job), "elapsed": fmt_duration(elapsed(job)), "log": "",
            "gpu": gpu_view(job), "gpu_can_run": not gpu.runnable(job), "gpu_enabled": gpu.ENABLED, "gpu_minutes": gpu.GPU_MINUTES,
-           "repair": repair_view(job),
+           "repair": repair_view(job), "safety": safety_view(job),
            "gpu_fixes": gpu.GPU_MAX_FIXES}
     if job["status"] == "running" and job["stage"] in ("agent", "prepare", "repair"):
         name = {"agent": orchestrator.agent_job, "prepare": orchestrator.prepare_job,
@@ -740,6 +754,34 @@ def _detail_table(items: list[dict], kind_col: bool = False, has_ev: bool | None
     return _table(head, rows)
 
 
+def _safety_md(sv: dict | None, num: str) -> list[str]:
+    """보고서의 안전 점검 절(num: 절 번호)."""
+    L = [f"### {num} 안전 점검", ""]
+    code = (sv or {}).get("code")
+    if code is None:
+        L += ["만든 코드의 안전 점검 기록이 없습니다(이 기능 전에 만든 작업).", ""]
+    elif not code["findings"]:
+        L += ["만든 코드에서 위험해 보이는 명령(원격 스크립트 실행, 비밀 파일 읽기, 시스템 파일 삭제 등)을 찾지 못했습니다. "
+              "규칙으로 찾는 점검이라 모든 위험을 잡지는 못합니다.", ""]
+    else:
+        L += [f"만든 코드에서 위험할 수 있는 곳 {len(code['findings'])}개를 찾았습니다(높음 {code['high']}, 보통 {code['medium']}). "
+              "실행하기 전에 확인해 주세요.", ""]
+        L += _table(["정도", "파일", "줄", "내용", "코드"],
+                    [["높음" if f["severity"] == "high" else "보통", f"`{f['path']}`", f["line"], f["label"], f"`{f['text']}`"]
+                     for f in code["findings"]]) + [""]
+    if sv and (sv["suspicious"] or sv["hidden"] or sv["invisible"]):
+        L += ["논문에서 AI에게 하는 지시처럼 보이는 곳입니다. PaperAgent는 이런 글을 지시로 따르지 않도록 했지만, "
+              "결과가 영향을 받았을 수 있으니 함께 확인해 주세요. 논문 부록의 프롬프트 예시일 수도 있습니다.", ""]
+        if sv["invisible"]:
+            L.append(f"- 보이지 않는 문자 {sv['invisible']}개를 지웠습니다.")
+        for h in sv["hidden"]:
+            L.append(f"- 사람에게 안 보이게 넣은 글을 지웠습니다: “{_short(h, 160)}”")
+        for x in sv["suspicious"]:
+            L.append(f"- {x['label']}: “{_short(x['snippet'], 200)}”")
+        L.append("")
+    return L
+
+
 def report_md(job: dict) -> str | None:
     """결과 보고서. ML Reproducibility Challenge의 재현 보고서 형식(맨 앞의 재현 요약, 재현 범위, 방법, 결과, 논의)을
     따르고, 어디까지 확인했는지는 ACM 아티팩트 배지의 구분(코드, 실행, 결과 재현)으로 적는다.
@@ -988,7 +1030,10 @@ def report_md(job: dict) -> str | None:
               "- 실제 실행 결과와 논문 수치의 비교는 직접 해야 합니다."]
     if rub and rub["auto"]:
         L.append("- 채점 기준도 LLM이 설계했으므로 논문의 모든 실험과 세부 설정을 담지 못했을 수 있습니다.")
-    L += ["- 검증도 LLM이 하므로 틀릴 수 있습니다. 그래서 항목마다 판단 이유를 함께 적었습니다.", ""]
+    L += ["- 검증도 LLM이 하므로 틀릴 수 있습니다. 그래서 항목마다 판단 이유를 함께 적었습니다.",
+          "- 코드는 LLM이 썼습니다. 실행하기 전에 내용을 확인하고, 가상환경이나 컨테이너처럼 다른 파일에 닿지 않는 곳에서 "
+          "실행해 주세요.", ""]
+    L += _safety_md(safety_view(job), "5.3" if later and not judged_all else "5.2")
 
     # 부록 A: 모든 항목의 기준, 논문 근거, 판단 이유. 영역마다 표를 나누되 칸은 모두 같다
     any_ev = any(x.get("evidence") for x in rows)

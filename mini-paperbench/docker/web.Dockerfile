@@ -8,6 +8,8 @@ COPY web/requirements.txt web-requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt -r web-requirements.txt
 # judge/: 루브릭 읽기와 Redis 키 이름, k8s/jobs/: Job 템플릿
 COPY judge/ judge/
+# 믿을 수 없는 입력(논문)과 LLM이 쓴 코드를 다루는 규칙: 에이전트·judge·웹이 함께 쓴다
+COPY safety/ safety/
 COPY k8s/jobs/ k8s/jobs/
 COPY web/ web/
 # data/ 와 results/ 는 hostPath(/data)로 붙인다

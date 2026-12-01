@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 
 from judge.common import connect, expire_run, k, llm_paused_until, pause_llm
+from safety.untrusted import scan_code
 from web import blob, gpu, k8s, records, scoring, store, usage_limit
 
 log = logging.getLogger("orchestrator")
@@ -184,6 +185,19 @@ def _quota_stop(job: dict, busy: dict, job_name: str, stage: str, what: str) -> 
     store.add_event(job, f"{what} 중 Claude 사용 한도에 걸렸습니다. 한도가 다시 채워지면({usage_limit.fmt_kst(until)}) "
                          "끝낸 부분은 건너뛰고 이 단계를 이어서 합니다")
     return True
+
+
+def _scan_code(job: dict) -> None:
+    """만든 코드의 안전 점검(safety/untrusted.py, LLM을 부르지 않는다). 결과는 작업 화면·보고서에 보이고, 위험한 명령이
+    있으면 GPU 실행을 막는다. 사용자는 이 코드를 내려받아 자기 컴퓨터에서 실행하기 때문이다."""
+    try:
+        job["safety"] = scan_code(Path(job["submission_dir"]))
+    except Exception:
+        log.warning("job %s: code scan failed", job["id"], exc_info=True)
+        return
+    s = job["safety"]
+    if s["high"]:
+        store.add_event(job, f"안전 점검: 만든 코드에서 위험해 보이는 명령 {s['high']}개를 찾았습니다. 실행하기 전에 확인해 주세요")
 
 
 def _fail(job: dict, message: str, detail: str = "") -> None:
@@ -438,6 +452,7 @@ def step(job: dict, busy: dict) -> None:
             _save_log(job, agent_job(job), "agent.log")
             job.update(stage="judge_wait", agent_finished_at=time.time())
             store.add_event(job, "코드 작성을 마쳤습니다")
+            _scan_code(job)
             records.after_agent(job)
         elif state == "failed":
             _save_log(job, agent_job(job), "agent.log")
@@ -559,6 +574,7 @@ def step(job: dict, busy: dict) -> None:
                 rep.update(rejudge=True, run=run)
                 job.update(judge_run=run, stage="judge_wait")
                 store.add_event(job, f"{rnd}번째 수정: 코드를 고쳤습니다(파일 {len(s['changed_files'])}개: {', '.join(s['changed_files'])})")
+                _scan_code(job)
             elif rnd == 1:
                 _finish(job, rep["before"], "코드를 고쳐서 충족할 수 있는 미충족 항목이 없어 첫 검증 결과로 마칩니다")
             else:

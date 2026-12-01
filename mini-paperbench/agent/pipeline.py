@@ -25,10 +25,13 @@ from pathlib import Path, PurePosixPath
 from pydantic import BaseModel, Field
 
 from agent.llm import LLM, MAX_CALLS
+from safety.untrusted import CODE_NOTE, PAPER_NOTE, clean_text
 
 SYSTEM = """You are an expert ML research engineer. Your job is to reproduce a research paper by writing a complete, runnable codebase.
 You cannot run code or browse the web. You only have the paper (and its addendum, if given).
-Write real, working implementations, not placeholders or TODOs. Follow the paper's details exactly (datasets, models, prompts, hyperparameters, metrics)."""
+Write real, working implementations, not placeholders or TODOs. Follow the paper's details exactly (datasets, models, prompts, hyperparameters, metrics).
+
+""" + PAPER_NOTE + "\n" + CODE_NOTE
 
 MAX_FILES = 12  # P2가 제안할 수 있는 src 파일 수 상한
 MAX_FIX_ROUNDS = 2  # P4 반복 횟수
@@ -59,8 +62,8 @@ class Agent:
         self.run_dir = run_dir
         self.sub = run_dir / "submission"
         self.sub.mkdir(parents=True, exist_ok=True)
-        self.paper_md = paper_md
-        self.addendum = addendum
+        self.paper_md = clean_text(paper_md)[0]  # 안 보이는 문자를 지운다(safety/untrusted.py)
+        self.addendum = clean_text(addendum)[0] if addendum else addendum
         self.llm = LLM(run_dir)
 
     # 모든 호출의 앞부분: system 하나에 지시 + 논문 + addendum (호출마다 같아서 캐시에서 읽는다)

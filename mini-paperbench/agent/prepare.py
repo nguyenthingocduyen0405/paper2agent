@@ -28,6 +28,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from agent.llm import LLM
+from safety.untrusted import PAPER_NOTE, clean_text, find_injection, hidden_pdf_text, strip_hidden_instructions
 
 RUBRIC_MODE = os.environ.get("RUBRIC_MODE", "basic")
 MIN_ITEMS, MAX_ITEMS = 20, 40
@@ -39,7 +40,9 @@ REFERENCES_RE = re.compile(r"^#{1,6}\s*(\d+\.?\s*)?(references|bibliography|참�
 
 SYSTEM = """You are an expert ML researcher who writes grading rubrics for paper reproductions, in the style of the PaperBench benchmark.
 A reproduction is a codebase written from scratch that implements the paper's methods and experiments.
-An automated judge reads the submitted code and decides pass or fail for each rubric item, so every item must be specific and checkable."""
+An automated judge reads the submitted code and decides pass or fail for each rubric item, so every item must be specific and checkable.
+
+""" + PAPER_NOTE
 
 # 항목 수 규칙. deep 모드(agent/rubric_graph.py)는 상한 없는 규칙을 쓴다: 상한을 없애도 항목은 늘지 않았고(2026-11-27 실험)
 # 항목을 늘리는 것은 뒤의 세분화 단계다
@@ -251,6 +254,22 @@ def main() -> None:
         write_atomic(md_path, fit_paper(md))
         print(f"paper.md: {len(md)} chars", flush=True)
     paper_md = md_path.read_text()
+    # 믿을 수 없는 입력: 안 보이는 문자를 지우고, PDF의 숨은 글 가운데 AI에게 하는 지시는 빼고, 지시처럼 보이는 곳을 적어 둔다
+    cleaned, n_invisible = clean_text(paper_md)
+    hidden_removed: list[str] = []
+    if pdf_path.exists():
+        try:
+            cleaned, hidden_removed = strip_hidden_instructions(cleaned, hidden_pdf_text(pdf_path))
+        except Exception as e:  # PDF를 다시 못 읽어도 준비는 계속한다
+            print(f"hidden text check skipped: {type(e).__name__}: {e}", flush=True)
+    if cleaned != paper_md:
+        paper_md = cleaned
+        write_atomic(md_path, paper_md)
+    meta["untrusted"] = {"invisible_chars": n_invisible, "hidden_removed": [x[:240] for x in hidden_removed],
+                         "suspicious": find_injection(paper_md)}
+    if n_invisible or hidden_removed or meta["untrusted"]["suspicious"]:
+        print(f"untrusted input: {n_invisible} invisible chars removed, {len(hidden_removed)} hidden instructions removed, "
+              f"{len(meta['untrusted']['suspicious'])} suspicious passages", flush=True)
     if len(paper_md.strip()) < MIN_PAPER_CHARS:
         raise SystemExit("논문 내용이 너무 짧습니다. 논문 본문 전체를 올려 주세요.")
     if len(paper_md) > MAX_PAPER_CHARS:  # 직접 올린 markdown

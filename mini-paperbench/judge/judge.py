@@ -22,6 +22,8 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, Internal
 from pydantic import BaseModel, ValidationError
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
+from safety.untrusted import JUDGE_NOTE, clean_text
+
 load_dotenv()
 
 MAX_PARSE_RETRIES = 3  # JSON 파싱 실패 시 재요청 최대 횟수
@@ -38,7 +40,9 @@ to reproduce the paper. The candidate has been asked to include a `reproduce.sh`
 
 To judge the submission, we have prepared a full rubric describing fine-grained criteria for different aspects of the paper.
 
-Your task is to check the submission and its outputs for ONE specific criterion from this rubric."""
+Your task is to check the submission and its outputs for ONE specific criterion from this rubric.
+
+""" + JUDGE_NOTE
 
 CRITERION_PROMPT = """The full grading rubric for the paper hierarchically decomposes various aspects of the paper. To provide more context for the criterion you are currently grading, here are some of the preceding criteria (DO NOT grade this, this is just for context):
 <preceding_criteria>
@@ -154,9 +158,9 @@ def build_context(paper_md: str, addendum: str, submission_dir: Path, category: 
     )
     parts = [
         SYSTEM_PROMPT,
-        f"The paper is below:\n{paper_md}",
-        f"If included with the paper, you will now be shown an addendum which provides clarification for the paper and how to evaluate its reproduction:\n<addendum>\n{addendum or '(NO ADDENDUM GIVEN)'}\n</addendum>",
-        f"{files_label}\n<files>\n{read_submission(sub, category)}\n</files>",
+        f"The paper is below:\n<paper>\n{clean_text(paper_md)[0]}\n</paper>",
+        f"If included with the paper, you will now be shown an addendum which provides clarification for the paper and how to evaluate its reproduction:\n<addendum>\n{clean_text(addendum)[0] if addendum else '(NO ADDENDUM GIVEN)'}\n</addendum>",
+        f"{files_label}\n<files>\n{clean_text(read_submission(sub, category))[0]}\n</files>",
         f"Here is the `reproduce.sh` provided in the submission, if any:\n<reproduce.sh>\n{reproduce_sh}\n</reproduce.sh>",
     ]
     if category != "Code Development":

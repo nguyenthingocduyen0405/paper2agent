@@ -11,4 +11,6 @@ RUN pip install --no-cache-dir pymupdf4llm==2.1
 # 채점 기준 자세히 만들기(agent.rubric_graph, RUBRIC_MODE=deep)만 쓴다. 다른 이미지에는 넣지 않는다
 RUN pip install --no-cache-dir langgraph==1.2.24
 COPY agent/ agent/
+# 믿을 수 없는 입력(논문)과 LLM이 쓴 코드를 다루는 규칙: 에이전트·judge·웹이 함께 쓴다
+COPY safety/ safety/
 CMD ["python", "-m", "agent.pipeline", "--help"]

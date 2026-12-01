@@ -64,6 +64,8 @@ def runnable(job: dict) -> str:
         return "PaperAgent가 만든 코드가 아니어서 실행하지 않습니다."
     if not (Path(job["submission_dir"]) / "reproduce.sh").is_file():
         return "reproduce.sh가 없어 실행할 수 없습니다."
+    if (job.get("safety") or {}).get("high"):
+        return "안전 점검에서 위험해 보이는 명령이 나와 실행하지 않습니다(작업 화면의 안전 점검 참고)."
     if is_active(job):
         return "이미 실행하고 있습니다."
     return ""

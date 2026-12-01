@@ -207,6 +207,20 @@
         </div>
       </div>
 
+      {% if safety and safety.warn %}
+      <div class="card">
+        <div class="cardhead"><h2>안전 점검</h2><span class="badge {{ 'bad' if safety.code and safety.code.high else 'wait' }}">확인 필요</span></div>
+        {% if safety.code and safety.code.findings %}
+        <p class="small">만든 코드에서 위험할 수 있는 곳 {{ safety.code.findings|length }}개(높음 {{ safety.code.high }}, 보통 {{ safety.code.medium }}). 실행하기 전에 확인해 주세요.{% if safety.code.high %} 위험한 명령이 있어 GPU 실행은 막았습니다.{% endif %}</p>
+        <ul class="small">{% for f in safety.code.findings[:10] %}<li>{{ '높음' if f.severity == 'high' else '보통' }} · <code>{{ f.path }}:{{ f.line }}</code> {{ f.label }}: <code>{{ f.text }}</code></li>{% endfor %}</ul>
+        {% endif %}
+        {% if safety.suspicious or safety.hidden %}
+        <p class="small">논문에서 AI에게 하는 지시처럼 보이는 곳 {{ safety.suspicious|length + safety.hidden|length }}개를 찾았습니다. 지시로 따르지 않도록 했지만 결과가 영향을 받았을 수 있습니다(논문 부록의 프롬프트 예시일 수도 있습니다).</p>
+        <ul class="small">{% for h in safety.hidden %}<li>안 보이게 넣은 글(지움): “{{ h[:160] }}”</li>{% endfor %}{% for x in safety.suspicious[:5] %}<li>{{ x.label }}: “{{ x.snippet[:200] }}”</li>{% endfor %}</ul>
+        {% endif %}
+      </div>
+      {% endif %}
+
       {% if repair and repair.state in ('done', 'undone', 'nothing') %}
       <div class="card">
         <div class="cardhead">
