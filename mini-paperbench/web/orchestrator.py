@@ -52,6 +52,8 @@ RATE_LIMIT_HINTS = ("rate limit", "ratelimit", "429")
 QUOTA_MARK = "LLM_QUOTA_EXCEEDED"
 # 한 작업이 사용 한도 때문에 단계를 다시 시작하는 최대 횟수. 넘으면 예전처럼 실패로 끝낸다(잘못 판단해 끝없이 도는 일을 막는다)
 MAX_QUOTA_RESUMES = int(os.environ.get("MAX_QUOTA_RESUMES", "20"))
+# 사용 한도 때문에 한 번에 기다리는 최대 시간. 7일 창보다 길게 둔다. 넘으면 실패로 끝낸다(풀리지 않는 거절을 끝없이 기다리지 않게)
+QUOTA_MAX_WAIT_SEC = float(os.environ.get("QUOTA_MAX_WAIT_SEC", str(8 * 24 * 3600)))
 
 
 def redis():
@@ -122,21 +124,45 @@ def _stop_run(run: str | None, why: str) -> None:
 
 
 def _llm_ok(job: dict, busy: dict, what: str) -> bool:
-    """LLM을 쓰는 단계(what)를 지금 시작해도 되는가. Claude 사용량이 기준을 넘었으면 '사용 한도 대기'로 표시하고 False."""
+    """LLM을 쓰는 단계(what)를 지금 시작해도 되는가. Claude 사용량이 기준을 넘었으면 '사용 한도 대기'로 표시하고 False.
+    표시를 지우는 일은 _quota_housekeeping이 한다(빈 자리를 기다리느라 이 함수가 불리지 않아도 지워지게)."""
     g = busy.get("llm") or usage_limit.OPEN
     if g["start"]:
-        if job.pop("quota_wait", None):
-            store.add_event(job, f"Claude 사용량이 기준 아래로 내려가 {what} 단계를 시작합니다")
         return True
     w = job.get("quota_wait")
-    job["quota_wait"] = {"since": (w or {}).get("since") or time.time(), "until": g["until"], "reason": g["reason"],
-                         "what": what}
-    if not w:
+    job["quota_wait"] = {"kind": "start", "since": (w or {}).get("since") or time.time(), "until": g["until"],
+                         "reason": g["reason"], "what": what}
+    if not w or w.get("what") != what:
         store.add_event(job, f"{g['reason']}. {what} 단계는 {usage_limit.fmt_kst(g['until'])} 이후에 시작합니다")
     return False
 
 
-def _quota_stop(job: dict, job_name: str, stage: str, what: str) -> bool:
+def _quota_housekeeping(job: dict, busy: dict) -> bool:
+    """사용 한도 대기 표시를 정리한다. 한도가 풀렸으면 지우고, 너무 오래 기다렸으면 실패로 끝낸다(그러면 True).
+    kind start: 단계를 시작하려고 기다림(사용량 기준이 풀리면 지운다). kind pause: 검증 중에 워커가 쉼(쉼이 끝나면 지운다)."""
+    w = job.get("quota_wait")
+    if not w:
+        return False
+    if time.time() - (w.get("since") or time.time()) > QUOTA_MAX_WAIT_SEC:
+        _fail(job, f"Claude 사용 한도가 {QUOTA_MAX_WAIT_SEC / 86400:.0f}일 넘게 풀리지 않아 작업을 멈췄습니다",
+              w.get("reason") or "")
+        return True
+    g = busy.get("llm") or usage_limit.OPEN
+    if w.get("kind") == "pause":
+        try:
+            paused = llm_paused_until(redis())
+        except Exception:  # Redis를 잠시 못 읽으면 표시를 그대로 둔다
+            return False
+        if not paused:
+            job.pop("quota_wait")
+            store.add_event(job, "Claude 사용 한도 쉼이 끝나 검증을 이어서 합니다")
+    elif g["start"]:
+        job.pop("quota_wait")
+        store.add_event(job, f"Claude 사용량이 기준 아래로 내려갔습니다. 차례가 오면 {w.get('what', '다음')} 단계를 시작합니다")
+    return False
+
+
+def _quota_stop(job: dict, busy: dict, job_name: str, stage: str, what: str) -> bool:
     """Job이 Claude 사용 한도에 걸려 멈췄으면 실패로 두지 않고 stage(대기)로 돌려놓는다. 그렇게 했으면 True.
     다시 시작하면 그 단계가 끝낸 부분(분석, 쓴 파일, 채점 기준 단계별 답, 고치기 계획)은 건너뛴다."""
     logs = k8s.job_logs(job_name, tail=80)
@@ -144,13 +170,17 @@ def _quota_stop(job: dict, job_name: str, stage: str, what: str) -> bool:
     if QUOTA_MARK not in logs or n >= MAX_QUOTA_RESUMES:
         return False
     m = re.search(QUOTA_MARK + r" resets_at=(\d+)", logs)
-    until = float(m.group(1)) if m else time.time() + usage_limit.UNKNOWN_RESET_SEC
+    # 시각을 모르거나 이미 지났으면(낡은 값) 조금 기다렸다가 다시 본다. 바로 다시 시작해 재시작 횟수를 써 버리지 않게
+    until = usage_limit.future_or_none(float(m.group(1)) if m else None) or time.time() + usage_limit.UNKNOWN_RESET_SEC
     try:  # 브리지가 다시 떠서 사용량을 잊어도 그 시각까지는 아무 단계도 시작하지 않게 한다
         pause_llm(redis(), until, f"{what} 단계가 Claude 사용 한도에 걸림")
     except Exception:
         log.warning("job %s: could not set the LLM pause key", job["id"], exc_info=True)
+    reason = "Claude 사용 한도에 걸렸습니다"
+    # 이번 차례에 뒤에 오는 작업도 바로 막는다(다음 차례의 판단을 기다리지 않게)
+    busy["llm"] = {**(busy.get("llm") or usage_limit.OPEN), "start": False, "until": until, "reason": reason}
     job.update(stage=stage, quota_resumes=n + 1,
-               quota_wait={"since": time.time(), "until": until, "reason": "Claude 사용 한도에 걸렸습니다", "what": what})
+               quota_wait={"kind": "start", "since": time.time(), "until": until, "reason": reason, "what": what})
     store.add_event(job, f"{what} 중 Claude 사용 한도에 걸렸습니다. 한도가 다시 채워지면({usage_limit.fmt_kst(until)}) "
                          "끝낸 부분은 건너뛰고 이 단계를 이어서 합니다")
     return True
@@ -348,6 +378,8 @@ def step(job: dict, busy: dict) -> None:
     if job.get("cancel_requested"):
         _cancel(job)
         return
+    if _quota_housekeeping(job, busy):
+        return
     stage = job["stage"]
 
     if stage == "prepare_wait":
@@ -381,7 +413,7 @@ def step(job: dict, busy: dict) -> None:
             records.after_prepare(job)
         elif state == "failed":
             _save_log(job, prepare_job(job), "prepare.log")
-            if _quota_stop(job, prepare_job(job), "prepare_wait", "채점 기준 설계"):
+            if _quota_stop(job, busy, prepare_job(job), "prepare_wait", "채점 기준 설계"):
                 return
             reason_file = paper_dir / "prepare_error.txt"  # agent.prepare가 남긴 사용자용 실패 이유
             reason = reason_file.read_text().strip() if reason_file.exists() else ""
@@ -409,7 +441,7 @@ def step(job: dict, busy: dict) -> None:
             records.after_agent(job)
         elif state == "failed":
             _save_log(job, agent_job(job), "agent.log")
-            if _quota_stop(job, agent_job(job), "queued", "코드 작성"):
+            if _quota_stop(job, busy, agent_job(job), "queued", "코드 작성"):
                 return
             _fail(job, "코드 작성 단계에서 오류가 났습니다", detail + "\n" + k8s.job_logs(agent_job(job), tail=30))
         elif state == "missing":
@@ -469,6 +501,7 @@ def step(job: dict, busy: dict) -> None:
         done = r.hlen(k(run, "results"))
         if done >= int(total):
             _judge_seen.pop(job["id"], None)
+            job.pop("quota_wait", None)  # 다 채점했다: 집계는 LLM을 쓰지 않는다
             label = f"web {job['id']}, {total} tasks" + (", mock" if job.get("mock") else "")
             k8s.create_job("analyze", analyze_job(job), ["--run", run, "--label", label])
             job["stage"] = "analyze"
@@ -477,16 +510,15 @@ def step(job: dict, busy: dict) -> None:
         paused = llm_paused_until(r)
         if paused:
             _judge_seen[job["id"]] = (done, time.time())
-            if not job.get("quota_wait"):
-                job["quota_wait"] = {"since": time.time(), "until": paused, "what": "검증",
+            w = job.get("quota_wait")
+            if not w or w.get("kind") != "pause":
+                job["quota_wait"] = {"kind": "pause", "since": time.time(), "until": paused, "what": "검증",
                                      "reason": "Claude 사용 한도 때문에 검증을 잠시 쉽니다"}
                 store.add_event(job, f"Claude 사용 한도 때문에 검증을 잠시 쉽니다. {usage_limit.fmt_kst(paused)}에 이어서 합니다"
                                      f" ({done}/{total} 항목 검증함)")
             else:
-                job["quota_wait"]["until"] = paused
+                w["until"] = paused
             return
-        if job.pop("quota_wait", None):
-            store.add_event(job, f"검증을 이어서 합니다 ({done}/{total} 항목 검증함)")
         # 진행이 멈췄는지: 결과 수가 JUDGE_STALL_SEC 동안 그대로면 실패로 끝내 다음 작업이 기다리지 않게 한다
         seen, since = _judge_seen.get(job["id"], (-1, time.time()))
         if done != seen:
@@ -535,7 +567,7 @@ def step(job: dict, busy: dict) -> None:
             _save_log(job, repair_job(job), "repair.log")
             records.after_repair(job)
             # 한도에 걸렸으면 이 바퀴를 다시 한다(agent/repair.py가 바퀴를 시작할 때 코드로 되돌리고 시작한다)
-            if state == "failed" and _quota_stop(job, repair_job(job), "repair_wait", "코드 고치기"):
+            if state == "failed" and _quota_stop(job, busy, repair_job(job), "repair_wait", "코드 고치기"):
                 return
             _undo_repair(job, "검증 결과로 코드를 고치다 오류가 나서 " + _undo_text(job),
                          detail + "\n" + k8s.job_logs(repair_job(job), tail=30))

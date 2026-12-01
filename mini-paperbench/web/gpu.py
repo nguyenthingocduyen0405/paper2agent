@@ -27,6 +27,7 @@ GPU_MINUTES = int(os.environ.get("GPU_RUN_MINUTES", "30"))
 GPU_MAX_FIXES = int(os.environ.get("GPU_MAX_FIXES", "2"))
 GPU_TIER = os.environ.get("GPU_TIER", "jpu-48-edu")
 JUDGE_STALL_SEC = float(os.environ.get("JUDGE_STALL_SEC", "1800"))
+QUOTA_MAX_WAIT_SEC = float(os.environ.get("QUOTA_MAX_WAIT_SEC", str(8 * 24 * 3600)))  # orchestrator와 같은 값
 _redis = None
 _seen: dict[str, tuple[int, float]] = {}
 
@@ -183,17 +184,33 @@ def _llm_ok(job: dict, busy: dict, what: str) -> bool:
     g = job["gpu"]
     gate = busy.get("llm") or usage_limit.OPEN
     if job.get("mock") or gate["start"]:
-        if g.pop("quota_wait", None):
-            store.add_event(job, f"Claude 사용량이 기준 아래로 내려가 {what} 단계를 시작합니다")
         return True
-    if not g.get("quota_wait"):
+    w = g.get("quota_wait")
+    if not w or w.get("what") != what:
         store.add_event(job, f"{gate['reason']}. {what} 단계는 {usage_limit.fmt_kst(gate['until'])} 이후에 시작합니다")
-    g["quota_wait"] = {"since": (g.get("quota_wait") or {}).get("since") or time.time(), "until": gate["until"],
+    g["quota_wait"] = {"since": (w or {}).get("since") or time.time(), "until": gate["until"],
                        "reason": gate["reason"], "what": what}
     return False
 
 
+def _quota_housekeeping(job: dict, busy: dict) -> bool:
+    """GPU 단계의 사용 한도 대기 표시 정리(orchestrator._quota_housekeeping과 같은 규칙). 끝냈으면 True."""
+    g = job["gpu"]
+    w = g.get("quota_wait")
+    if not w:
+        return False
+    if time.time() - (w.get("since") or time.time()) > QUOTA_MAX_WAIT_SEC:
+        _end(job, "failed", f"Claude 사용 한도가 {QUOTA_MAX_WAIT_SEC / 86400:.0f}일 넘게 풀리지 않아 GPU 단계를 멈췄습니다.")
+        return True
+    if job.get("mock") or (busy.get("llm") or usage_limit.OPEN)["start"]:
+        g.pop("quota_wait")
+        store.add_event(job, f"Claude 사용량이 기준 아래로 내려갔습니다. 차례가 오면 {w.get('what', '다음')} 단계를 시작합니다")
+    return False
+
+
 def step(job: dict, busy: dict) -> None:
+    if _quota_housekeeping(job, busy):
+        return
     g = job["gpu"]
     st = g["status"]
     if st == "queued":

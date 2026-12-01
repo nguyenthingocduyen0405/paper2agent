@@ -86,7 +86,7 @@
           {% for name, w in c.windows.items() %}
           <tr><td>{{ w.label }}</td>
             <td>{% if w.status == 'rejected' %}한도에 걸림{% elif w.utilization is not none %}{{ (100 * w.utilization)|round|int }}%{% else %}-{% endif %}</td>
-            <td>{{ fmt_time(w.resets_at) or '-' }}</td><td>{{ (100 * w.start_max)|round|int }}% 미만</td></tr>
+            <td>{{ fmt_time(w.resets_at) or '-' }}</td><td>{% if w.gates %}{{ (100 * w.start_max)|round|int }}% 미만{% else %}보기만 함{% endif %}</td></tr>
           {% endfor %}
         </tbody>
       </table>

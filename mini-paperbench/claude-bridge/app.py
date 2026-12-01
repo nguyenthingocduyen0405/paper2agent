@@ -79,7 +79,10 @@ BRIDGE_NOTE = (
 
 # Latest subscription usage reported by Claude Code (RateLimitEvent, sent at the start of every run).
 # Kept in memory: after a restart it is unknown until the next run, and callers treat unknown as "go ahead".
-USAGE: dict[str, Any] = {"updated_at": None, "status": None, "windows": {}, "limited_at": None}
+# Top-level status/resets_at/type say whether requests are refused now and until when (a window marked
+# rejected alone does not mean refusal); windows hold each window's share used.
+USAGE: dict[str, Any] = {"updated_at": None, "status": None, "resets_at": None, "type": None, "windows": {},
+                         "limited_at": None}
 
 
 def record_usage(info: RateLimitInfo, now: float | None = None) -> None:
@@ -91,16 +94,20 @@ def record_usage(info: RateLimitInfo, now: float | None = None) -> None:
             windows[name] = {"utilization": w.get("utilization"), "resets_at": w.get("resetsAt"), "status": w.get("status")}
     if not windows and info.rate_limit_type:  # older reports name only the window that applies
         windows[info.rate_limit_type] = {"utilization": info.utilization, "resets_at": info.resets_at, "status": info.status}
-    USAGE.update(updated_at=now or time.time(), status=info.status, windows=windows or USAGE["windows"])
+    USAGE.update(updated_at=now or time.time(), status=info.status, resets_at=info.resets_at, type=info.rate_limit_type,
+                 windows=windows or USAGE["windows"])
     if info.status == "rejected":
         USAGE["limited_at"] = USAGE["updated_at"]
 
 
-def limit_resets_at(info: RateLimitInfo | None = None) -> int | None:
-    """When the limit that was hit resets: the run's own report, else the latest rejected window."""
-    if info is not None and info.status == "rejected" and info.resets_at:
+def limit_resets_at(info: RateLimitInfo | None = None, now: float | None = None) -> int | None:
+    """When the limit that was hit resets: the run's own report, else the latest rejected window.
+    Times already past are dropped (a stale time would make callers retry at once)."""
+    now = time.time() if now is None else now
+    if info is not None and info.status == "rejected" and info.resets_at and info.resets_at > now:
         return int(info.resets_at)
-    times = [w.get("resets_at") for w in USAGE["windows"].values() if w.get("status") == "rejected" and w.get("resets_at")]
+    times = [w.get("resets_at") for w in USAGE["windows"].values()
+             if w.get("status") == "rejected" and w.get("resets_at") and w["resets_at"] > now]
     return int(max(times)) if times else None
 
 

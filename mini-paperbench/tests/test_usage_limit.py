@@ -65,8 +65,28 @@ def test_decide_holds_new_work_above_the_start_level_and_pauses_near_the_limit()
     assert not g["start"] and g["until"] == pytest.approx(now + 7200)
     g = usage_limit.decide(_usage(five=0.96, five_reset=now + 600), None, now)  # 멈춤 기준 95%
     assert not g["start"] and g["pause_until"] == pytest.approx(now + 600)
-    g = usage_limit.decide(_usage(five=1.0, five_status="rejected", five_reset=now + 900), None, now)
-    assert g["pause_until"] == pytest.approx(now + 900) and "한도에 걸림" in g["reason"]
+    refused = dict(_usage(0.5, 0.7), status="rejected", resets_at=now + 900, type="five_hour")  # 맨 위 상태가 거절을 말한다
+    g = usage_limit.decide(refused, None, now)
+    assert g["pause_until"] == pytest.approx(now + 900) and "5시간 한도에 걸림" in g["reason"]
+
+
+def test_decide_does_not_stop_for_a_rejected_side_window_alone():
+    now = time.time()
+    u = _usage(0.4, 0.5)
+    u["windows"]["seven_day_opus"] = {"utilization": 1.0, "resets_at": now + 86400, "status": "rejected"}
+    g = usage_limit.decide(u, None, now)
+    assert g["start"] and not g["windows"]["seven_day_opus"]["gates"]
+
+
+def test_decide_with_unknown_reset_time_holds_a_fixed_while_then_opens():
+    t0 = 1_000_000.0
+    u = {"updated_at": t0, "status": "rejected", "resets_at": None, "type": None, "windows": {
+        "five_hour": {"utilization": 0.97, "resets_at": None, "status": "allowed"}}}
+    a = usage_limit.decide(u, None, t0 + 10)
+    b = usage_limit.decide(u, None, t0 + 300)
+    assert not a["start"] and a["pause_until"] == b["pause_until"] == t0 + usage_limit.UNKNOWN_RESET_SEC  # 뒤로 밀리지 않는다
+    c = usage_limit.decide(u, None, t0 + usage_limit.UNKNOWN_RESET_SEC + 1)
+    assert c["start"]  # 낡은 값은 믿지 않는다(다음 호출이 새 값을 알려 준다)
 
 
 def test_decide_treats_a_window_whose_reset_time_passed_as_refilled():
@@ -317,3 +337,83 @@ def test_waiting_and_its_time_are_saved():
     b = orchestrator._signature(job)
     job["quota_wait"] = {"until": 123.0}
     assert len({a, b, orchestrator._signature(job)}) == 3
+
+
+def test_stale_reset_time_waits_instead_of_restarting_at_once(quiet, monkeypatch):
+    monkeypatch.setattr(orchestrator, "_redis", DictRedis())
+    monkeypatch.setattr(orchestrator, "_save_log", lambda *a: None)
+    monkeypatch.setattr(orchestrator.k8s, "job_state", lambda name: ("failed", ""))
+    monkeypatch.setattr(orchestrator.k8s, "job_logs", lambda name, tail=30: "LLM_QUOTA_EXCEEDED resets_at=1000 (stale)")
+    busy = {"prepare": 0, "agent": 1, "judge": 0, "gpu": 0, "llm": dict(usage_limit.OPEN)}
+    job = {"id": "q11", "stage": "agent", "status": "running", "paper_dir": "/p", "events": []}
+    orchestrator.step(job, busy)
+    assert job["quota_wait"]["until"] > time.time() + usage_limit.UNKNOWN_RESET_SEC - 5
+    # 같은 차례의 다음 작업도 바로 막힌다
+    nxt = {"id": "q12", "stage": "queued", "status": "running", "paper_dir": "/p", "events": []}
+    orchestrator.step(nxt, dict(busy, agent=0))
+    assert nxt["stage"] == "queued" and nxt["quota_wait"]["what"] == "코드 작성" and not quiet
+
+
+def test_wait_banner_goes_away_when_usage_drops_even_without_a_free_slot(quiet):
+    job = {"id": "q13", "stage": "queued", "status": "running", "paper_dir": "/p", "events": [],
+           "quota_wait": {"kind": "start", "since": time.time(), "until": time.time() + 60, "reason": "r", "what": "코드 작성"}}
+    orchestrator.step(job, {"prepare": 0, "agent": orchestrator.MAX_AGENT_JOBS, "judge": 0, "gpu": 0, "llm": usage_limit.OPEN})
+    assert job["stage"] == "queued" and "quota_wait" not in job and not quiet  # 빈 자리를 기다리는 것은 한도 대기가 아니다
+
+
+def test_waiting_too_long_fails_the_job(quiet, monkeypatch):
+    monkeypatch.setattr(orchestrator, "QUOTA_MAX_WAIT_SEC", 10.0)
+    job = {"id": "q14", "stage": "queued", "status": "running", "paper_dir": "/p", "events": [],
+           "quota_wait": {"kind": "start", "since": time.time() - 60, "until": time.time() + 60, "reason": "r", "what": "코드 작성"}}
+    orchestrator.step(job, {"prepare": 0, "agent": 0, "judge": 0, "gpu": 0, "llm": _closed(time.time() + 60)})
+    assert job["status"] == "failed" and "풀리지 않아" in job["error"] and "quota_wait" not in job
+
+
+def test_admin_retry_counts_quota_restarts_afresh(monkeypatch):
+    from web import admin
+
+    monkeypatch.setattr(admin.store, "add_event", lambda job, text: None)
+    monkeypatch.setattr(admin.store, "save", lambda job: None)
+    job = {"id": "q15", "status": "failed", "stage": "agent", "failed_stage": "agent", "quota_resumes": 20,
+           "error": "x", "events": []}
+    before = orchestrator.agent_job(job)
+    assert admin.retry(job, "admin") == ""
+    assert "quota_resumes" not in job and orchestrator.agent_job(job) != before
+
+
+def test_worker_waits_when_the_reset_time_is_already_past(monkeypatch):
+    fakeredis = pytest.importorskip("fakeredis")
+    from judge import worker
+    from judge.common import GROUP
+
+    class Limiter:
+        def acquire(self, tokens):
+            return 0.0
+
+    r = fakeredis.FakeRedis(decode_responses=True)
+    run, stream = "w2", k("w2", "tasks")
+    r.set(k(run, "total"), 1)
+    r.xgroup_create(stream, GROUP, id="0", mkstream=True)
+    r.xadd(stream, {"run": run, "leaf_id": "L1", "leaf": json.dumps({"id": "L1", "requirements": "x",
+                                                                      "task_category": "Code Development", "preceding": []})})
+    monkeypatch.setattr(worker, "_load_run_ctx", lambda *a: {"paper_md": "p", "addendum": "", "submission_dir": ROOT,
+                                                             "est_tokens": 1, "est_tokens_warm": 1, "mock": False, "quick": False})
+    monkeypatch.setattr(worker, "wait_or_warm", lambda *a, **kw: False)
+    monkeypatch.setattr(worker, "judge_leaf", lambda *a, **kw: (_ for _ in ()).throw(
+        _limit_error("Claude subscription rate limit reached (resets_at=1000)")))
+    msg_id, fields = r.xreadgroup(GROUP, "c1", {stream: ">"}, count=1)[0][1][0]
+    worker.process_message(r, stream, "c1", Limiter(), msg_id, fields, reclaimed=False)
+    assert llm_paused_until(r) > time.time() + worker.QUOTA_RETRY_SEC - 5  # 지난 시각이면 바로 다시 하지 않는다
+
+
+def test_bridge_drops_reset_times_already_past():
+    sdk = pytest.importorskip("claude_agent_sdk")
+    pytest.importorskip("fastapi")
+    spec = importlib.util.spec_from_file_location("bridge_app2", ROOT / "claude-bridge" / "app.py")
+    app = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(app)
+    info = sdk.RateLimitInfo(status="rejected", resets_at=1000, rate_limit_type="five_hour",
+                             raw={"unifiedWindows": {"five_hour": {"utilization": 1.0, "resetsAt": 1000, "status": "rejected"}}})
+    app.record_usage(info, now=999.0)
+    assert app.USAGE["status"] == "rejected" and app.USAGE["resets_at"] == 1000 and app.USAGE["type"] == "five_hour"
+    assert app.limit_resets_at(info, now=999.0) == 1000 and app.limit_resets_at(info, now=2000.0) is None

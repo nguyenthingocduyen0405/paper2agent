@@ -206,7 +206,9 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
             warm_done(r, run, category, ok=False, consumer=consumer)
         if is_quota_error(e):
             # 사용 한도: 실패가 아니다. 모든 워커를 쉬게 하고, 이 항목은 새 메시지로 다시 넣어 풀린 뒤 채점한다
-            until = quota_resets_at(e) or time.time() + QUOTA_RETRY_SEC
+            until = quota_resets_at(e)
+            if not until or until <= time.time():  # 시각을 모르거나 이미 지났다: 조금 쉬었다가 다시 본다
+                until = time.time() + QUOTA_RETRY_SEC
             pause_llm(r, until, f"{type(e).__name__}: {str(e)[:200]}")
             r.xadd(stream, fields)
             ack_and_trim()

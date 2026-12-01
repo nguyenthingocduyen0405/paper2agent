@@ -66,7 +66,9 @@ def retry(job: dict, by: str) -> str:
     if stage == "judge_wait":
         job["judge_run"] = f"{job['id']}t{n}"  # 멈춘 검증의 Redis 기록과 섞이지 않게 새 run으로
         job.pop("judge_step", None)
-    for key in ("error", "error_detail", "failed_stage", "finished_at", "archived_at", "cancel_requested", "score"):
+    # 사용 한도로 다시 시작한 횟수도 새로 센다(관리자가 다시 시도하면 retries가 늘어 Job 이름은 따로 겹치지 않는다)
+    for key in ("error", "error_detail", "failed_stage", "finished_at", "archived_at", "cancel_requested", "score",
+                "quota_resumes", "quota_wait"):
         job.pop(key, None)
     job.update(status="running", stage=stage, retries=n)  # retries가 바뀌면 쿠버네티스 Job 이름도 바뀐다
     store.add_event(job, f"{by}님이 {STAGE_NAME[stage]} 단계부터 다시 시도합니다 ({n}번째)")
