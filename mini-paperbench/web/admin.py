@@ -131,7 +131,8 @@ def user_usage(since_today: float) -> dict[int, dict]:
 
 # ---------- 시스템 상태 ----------
 
-SECTIONS = ("public", "host", "cluster", "queue", "redis", "llm", "rds", "s3")
+SECTIONS = ("public", "host", "cluster", "queue", "redis", "llm", "rds", "s3", "backup")
+BACKUP_STALE_SEC = 36 * 3600  # 마지막 백업이 이보다 오래되면 경고한다(EC2는 실습 세션 동안만 켜지므로 하루보다 넉넉히)
 
 
 def _section(name: str) -> dict:
@@ -205,6 +206,20 @@ def _llm() -> dict:
     out["limited"] = [{"id": i, "at": t} for i, t in limited[:5]]
     out["claude"] = usage_limit.snapshot(orchestrator.redis())
     return out
+
+
+def _backup() -> dict:
+    """백업 상태(scripts/backup.sh가 /data/web/backup_status.json에 적는다). 백업을 설치하지 않은 서버면 enabled False."""
+    path = store.DATA / "web" / "backup_status.json"
+    try:
+        st = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {"enabled": False}
+    last = st.get("last_ok")
+    age = time.time() - last if last else None
+    return {"enabled": True, "last_ok": last, "age": age, "snapshot": st.get("snapshot"), "summary": st.get("summary"),
+            "error": st.get("error"), "last_try": st.get("last_try"), "repo_s3": st.get("repo_s3"),
+            "stale": age is None or age > BACKUP_STALE_SEC}
 
 
 # AWS API는 한 번에 0.2~0.4초 걸린다. 클라이언트는 한 번만 만들고, 자주 안 바뀌는 값은 잠깐 기억해 둔다

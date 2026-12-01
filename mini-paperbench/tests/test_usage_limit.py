@@ -417,3 +417,19 @@ def test_bridge_drops_reset_times_already_past():
     app.record_usage(info, now=999.0)
     assert app.USAGE["status"] == "rejected" and app.USAGE["resets_at"] == 1000 and app.USAGE["type"] == "five_hour"
     assert app.limit_resets_at(info, now=999.0) == 1000 and app.limit_resets_at(info, now=2000.0) is None
+
+
+def test_admin_backup_card_reads_the_status_file(tmp_path, monkeypatch):
+    from web import admin, store
+
+    monkeypatch.setattr(store, "DATA", tmp_path)
+    assert admin._backup() == {"enabled": False}
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "backup_status.json").write_text(json.dumps(
+        {"last_ok": time.time() - 3600, "snapshot": "ab12cd34", "summary": "snapshot ab12cd34", "error": None,
+         "last_try": time.time() - 3600, "repo_s3": "s3.us-east-1.amazonaws.com/b/backups/restic"}))
+    b = admin._backup()
+    assert b["enabled"] and not b["stale"] and b["snapshot"] == "ab12cd34"
+    (tmp_path / "web" / "backup_status.json").write_text(json.dumps({"last_ok": time.time() - 40 * 3600, "error": "boom"}))
+    b = admin._backup()
+    assert b["stale"] and b["error"] == "boom"

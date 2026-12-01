@@ -34,6 +34,21 @@
 {% endif %}
 {% endmacro %}
 
+{% macro backup_card(b) %}
+<div class="card">
+  <div class="cardhead"><h2>백업</h2>{% if b.ok and b.enabled %}<span class="badge {{ 'bad' if b.error else ('wait' if b.stale else 'ok') }}">{{ '실패' if b.error else ('오래됨' if b.stale else '정상') }}</span>{% endif %}</div>
+  {{ failed(b) }}
+  {% if b.ok and b.enabled %}
+  <p class="small">마지막 성공: {% if b.last_ok %}{{ fmt_time(b.last_ok) }} ({{ fmt_duration(b.age) }} 전){% else %}아직 없음{% endif %}{% if b.snapshot %} · 스냅숏 <code>{{ b.snapshot }}</code>{% endif %}</p>
+  {% if b.summary %}<p class="small muted">{{ b.summary }}</p>{% endif %}
+  {% if b.error %}<div class="alert bad small">마지막 시도({{ fmt_time(b.last_try) }})가 실패했습니다: {{ b.error }}</div>{% endif %}
+  <p class="small muted">DB, 작업 데이터, 설정, 코드를 하루 한 번 암호화해 이 서버 디스크와 S3(<code>{{ b.repo_s3 }}</code>)에 둡니다. 일 7개, 주 4개, 월 3개를 남깁니다. EC2가 켜져 있을 때만 돕니다.</p>
+  {% elif b.ok %}
+  <p class="small muted">이 서버에는 자동 백업이 설치되어 있지 않습니다(scripts/install_backup.sh, AWS 배포용).</p>
+  {% endif %}
+</div>
+{% endmacro %}
+
 {% macro job_actions(j, next) %}
 <span class="job-actions">
   {% if j.status == 'running' and not j.cancel_requested %}

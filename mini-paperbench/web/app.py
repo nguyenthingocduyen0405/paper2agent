@@ -859,7 +859,7 @@ def job_delete(request: Request, job_id: str, next: str = Form("")):
 @app.get("/admin", response_class=HTMLResponse)
 def admin_overview(request: Request):
     _require_admin(request)
-    return _render(request, "admin_overview.html", {"s": admin.status("public", "host", "queue", "llm", "rds"),
+    return _render(request, "admin_overview.html", {"s": admin.status("public", "host", "queue", "llm", "rds", "backup"),
                                                     "lab_hours": admin.LAB_SESSION_SEC // 3600})
 
 
