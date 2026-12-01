@@ -66,7 +66,9 @@ export const options = {
   thresholds: {
     'http_req_failed{kind:page}': ['rate<0.01'],
     'http_req_duration{kind:page}': ['p(95)<500'],
+    'checks{kind:page}': ['rate>0.99'],  // 200이어도 로그인 화면으로 돌려보내졌으면 실패로 센다
   },
+  noCookiesReset: true,  // 로그인 쿠키를 반복마다 지우지 않는다(사람처럼 한 번 로그인하고 계속 쓴다)
   summaryTrendStats: ['avg', 'min', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
   discardResponseBodies: false,
 };
@@ -76,14 +78,14 @@ const HEADERS = { Origin: BASE };  // 웹은 같은 출처(Origin)에서 온 POS
 function login() {
   const res = http.post(`${BASE}/login`, { username: __ENV.ADMIN_USERNAME, password: __ENV.ADMIN_PASSWORD, next: '/' },
     { headers: HEADERS, tags: { name: 'login', kind: 'login' } });
-  check(res, { 'login ok': (r) => r.status === 200 && !r.url.includes('/login') });
+  check(res, { 'login ok': (r) => r.status === 200 && !r.url.includes('/login') }, { kind: 'login' });
 }
 
 let loggedIn = false;  // VU마다 따로(모듈 변수는 VU별로 있다)
 
 function page(path, name) {
   const res = http.get(`${BASE}${path}`, { tags: { name, kind: 'page' } });
-  check(res, { [`${name} 200`]: (r) => r.status === 200 && !r.url.includes('/login') });
+  check(res, { [`${name} 200`]: (r) => r.status === 200 && !r.url.includes('/login') }, { kind: 'page' });
   return res;
 }
 
@@ -114,6 +116,6 @@ export function submit() {
   const res = http.post(`${BASE}/jobs`, { library_key: `synthetic/${p}`, mock: '1',
     skip_submission: `data/synthetic/${p}/submissions/${s}` }, { headers: HEADERS, tags: { name: 'submit', kind: 'submit' } });
   const ok = res.status === 200 && /\/jobs\/w[0-9a-f]{6}/.test(res.url);
-  check(res, { 'job created': () => ok });
+  check(res, { 'job created': () => ok }, { kind: 'submit' });
   if (ok) jobsSubmitted.add(1); else jobsRejected.add(1);
 }
