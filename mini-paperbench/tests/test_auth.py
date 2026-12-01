@@ -16,6 +16,39 @@ def test_password_hash_and_verify():
     assert not auth.verify_password("secret-pass-123", "bcrypt$1$2$3$aa$bb")
 
 
+def test_scrypt_runs_at_most_slots_at_once(monkeypatch):
+    # 로그인이 몰려도 scrypt(16 MiB)는 정해진 수만 동시에 돈다(메모리 한도를 넘지 않게)
+    import hashlib
+    import threading
+
+    lock, now, peak = threading.Lock(), [0], [0]
+    real = hashlib.scrypt
+
+    def tracked(*a, **kw):
+        with lock:
+            now[0] += 1
+            peak[0] = max(peak[0], now[0])
+        try:
+            time.sleep(0.02)
+            return real(*a, **kw)
+        finally:
+            with lock:
+                now[0] -= 1
+
+    monkeypatch.setattr(auth, "_SCRYPT_SLOTS", threading.BoundedSemaphore(2))
+    monkeypatch.setattr(auth.hashlib, "scrypt", tracked)
+    stored = auth.hash_password("secret-pass-123")
+    ok = []
+    threads = [threading.Thread(target=lambda: ok.append(auth.verify_password("secret-pass-123", stored)))
+               for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert ok == [True] * 12
+    assert peak[0] == 2
+
+
 def test_check_new_user_validation():
     assert auth.check_new_user("alice_01", "longpassword", "user") == []
     errs = auth.check_new_user("a!", "short", "superuser")

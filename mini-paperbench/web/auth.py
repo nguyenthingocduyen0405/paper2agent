@@ -27,6 +27,9 @@ ROLES = ("user", "admin")
 DEFAULT_DAILY_LIMIT = 3
 SERVICE_USER = "service"
 _N, _R, _P = 2 ** 14, 8, 1
+# scrypt는 한 번에 128*r*n 바이트(16 MiB)를 쓴다. 로그인이 한꺼번에 몰리면(예: 사용자 100명이 동시에 접속)
+# 웹 스레드마다 16 MiB씩 잡아 메모리 한도를 넘는다. 동시에 도는 scrypt 수를 묶고, 나머지는 잠깐 기다린다
+_SCRYPT_SLOTS = threading.BoundedSemaphore(int(os.environ.get("SCRYPT_CONCURRENCY", "4")))
 LOCK_AFTER, LOCK_SEC = 5, 60
 IP_LOCK_AFTER = 15
 _MAX_TRACKED_KEYS = 4096
@@ -35,9 +38,14 @@ _ip_failures: dict[str, list[float]] = {}
 _fail_lock = threading.Lock()
 
 
+def _scrypt(password: bytes, salt: bytes, n: int, r: int, p: int, dklen: int) -> bytes:
+    with _SCRYPT_SLOTS:
+        return hashlib.scrypt(password, salt=salt, n=n, r=r, p=p, dklen=dklen)
+
+
 def hash_password(password: str) -> str:
     salt = os.urandom(16)
-    dk = hashlib.scrypt(password.encode(), salt=salt, n=_N, r=_R, p=_P, dklen=32)
+    dk = _scrypt(password.encode(), salt=salt, n=_N, r=_R, p=_P, dklen=32)
     return f"scrypt${_N}${_R}${_P}${salt.hex()}${dk.hex()}"
 
 
@@ -46,8 +54,8 @@ def verify_password(password: str, stored: str) -> bool:
         algo, n, r, p, salt, want = stored.split("$")
         if algo != "scrypt":
             return False
-        dk = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p),
-                            dklen=len(want) // 2)
+        dk = _scrypt(password.encode(), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p),
+                     dklen=len(want) // 2)
     except (ValueError, TypeError):
         return False
     return hmac.compare_digest(dk.hex(), want)

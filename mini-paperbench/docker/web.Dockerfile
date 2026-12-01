@@ -3,6 +3,10 @@
 FROM python:3.11.9-slim-bookworm
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+# glibc malloc은 큰 블록(로그인 scrypt의 16 MiB)을 free한 뒤 mmap 기준을 그만큼 올려, 다음부터는 스레드별 힙에서
+# 받고 돌려준 뒤에도 OS에 반환하지 않는다(스레드 40개 x 16 MiB). 기준을 고정하면 128 KiB 이상은 늘 mmap으로 받고
+# free하는 즉시 반환한다. 측정(로컬, 한도 768Mi): 동시 로그인 30번 후 RSS 619 MB → 136 MB, 100번은 OOM → 149 MB
+ENV MALLOC_MMAP_THRESHOLD_=131072
 COPY requirements.txt .
 COPY web/requirements.txt web-requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt -r web-requirements.txt
