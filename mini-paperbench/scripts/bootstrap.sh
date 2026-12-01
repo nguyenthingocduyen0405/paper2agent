@@ -166,7 +166,7 @@ if [ -n "$PUBLIC_HOST" ]; then
 fi
 # 백업(AWS 배포만: S3_BUCKET이 있을 때). 설치는 다시 해도 되고, 실패해도 배포는 계속한다(scripts/install_backup.sh)
 if [ -n "${S3_BUCKET:-}" ]; then
-  sudo scripts/install_backup.sh || echo "warning: backup install failed; run sudo scripts/install_backup.sh by hand"
+  sudo bash scripts/install_backup.sh || echo "warning: backup install failed; run sudo scripts/install_backup.sh by hand"
 fi
 $KUBECTL -n paperbench get pods
 echo
