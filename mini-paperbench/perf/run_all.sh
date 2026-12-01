@@ -30,10 +30,25 @@ done < <(grep -E '^ADMIN_(USERNAME|PASSWORD)=' .env)
 
 web_pod() { sudo kubectl -n paperbench get pod -l app=web --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}'; }
 jobs() {  # jobs <cmd> <start> [timeout]
-  local w; w=$(web_pod)
-  sudo kubectl -n paperbench cp perf/jobs_pod.py "$w:/tmp/jobs_pod.py" >/dev/null
-  sudo kubectl -n paperbench exec "$w" -- sh -c "cd /app && PYTHONPATH=/app python /tmp/jobs_pod.py $*"
+  # 웹 컨테이너가 시험 중에 다시 시작되면(예: 메모리 한도 초과) exec가 끊긴다. 준비될 때까지 기다렸다가 다시 한다(3번까지)
+  local w try
+  for try in 1 2 3; do
+    sudo kubectl -n paperbench wait pod -l app=web --for=condition=Ready --timeout=300s >/dev/null 2>&1 || true
+    w=$(web_pod) || w=""
+    if [ -n "$w" ] && sudo kubectl -n paperbench cp perf/jobs_pod.py "$w:/tmp/jobs_pod.py" >/dev/null \
+       && sudo kubectl -n paperbench exec "$w" -- sh -c "cd /app && PYTHONPATH=/app python /tmp/jobs_pod.py $*"; then
+      return 0
+    fi
+    echo "[$(date '+%F %T')] jobs $1: attempt $try failed" >> "$OUT/run.log"
+    sleep 20
+  done
+  echo "{\"error\": \"jobs $1 failed 3 times\"}"
 }
+web_state() {  # 웹 Pod의 재시작 수와 마지막 종료 이유(예: OOMKilled)
+  sudo kubectl -n paperbench get pod -l app=web -o jsonpath='{range .items[*]}{.metadata.name} restarts={.status.containerStatuses[0].restartCount} last={.status.containerStatuses[0].lastState.terminated.reason}@{.status.containerStatuses[0].lastState.terminated.finishedAt}{"\n"}{end}' || true
+}
+MON=""
+trap '[ -n "$MON" ] && kill "$MON" 2>/dev/null || true' EXIT
 
 run_k6() {  # run_k6 <test> <result dir>
   local t=$1 d=$2
@@ -63,7 +78,7 @@ fi
 for t in "${TESTS[@]}"; do
   d="$OUT/$t"
   mkdir -p "$d"
-  echo "[$(date '+%F %T')] $t: start" | tee -a "$OUT/run.log"
+  echo "[$(date '+%F %T')] $t: start (web: $(web_state))" | tee -a "$OUT/run.log"
   start=$(date +%s)
   python3 perf/monitor.py "$d/monitor.csv" 15 2>>"$d/monitor.err" &
   MON=$!
@@ -77,7 +92,8 @@ for t in "${TESTS[@]}"; do
   jobs export "$start" > "$d/jobs.json"
   jobs delete "$start" > "$d/delete.json"
   printf '{"test": "%s", "start": %s, "k6_end": %s, "drained": %s, "base": "%s"}\n' "$t" "$start" "$k6_end" "$drained" "$BASE" > "$d/times.json"
-  echo "[$(date '+%F %T')] $t: done ($(cat "$d/delete.json"))" | tee -a "$OUT/run.log"
+  web_state > "$d/web_state.txt"
+  echo "[$(date '+%F %T')] $t: done ($(cat "$d/delete.json")) web: $(cat "$d/web_state.txt")" | tee -a "$OUT/run.log"
   sleep 60  # 다음 시험 전에 식힌다
 done
 echo "[$(date '+%F %T')] all done" | tee -a "$OUT/run.log"
