@@ -14,7 +14,7 @@ from judge.common import LLM_PAUSE_KEY, k, llm_paused_until
 from web import orchestrator, usage_limit
 
 ROOT = Path(__file__).resolve().parents[1]
-RESET = 1796100600
+RESET = int(time.time()) + 6 * 3600  # 제한이 풀리는 시각: 늘 미래여야 한다(고정 값은 그 시각이 지나면 시험이 깨졌다)
 
 
 def _usage(five=0.5, seven=0.7, five_status="allowed", seven_status="allowed", five_reset=None, seven_reset=None):
@@ -24,7 +24,8 @@ def _usage(five=0.5, seven=0.7, five_status="allowed", seven_status="allowed", f
         "seven_day": {"utilization": seven, "resets_at": seven_reset or now + 86400, "status": seven_status}}}
 
 
-def _limit_error(text="Claude subscription rate limit reached (resets_at=1796100600)") -> RateLimitError:
+def _limit_error(text: str | None = None) -> RateLimitError:
+    text = text or f"Claude subscription rate limit reached (resets_at={RESET})"
     resp = httpx.Response(429, request=httpx.Request("POST", "http://bridge/v1/chat/completions"))
     return RateLimitError(text, response=resp, body=None)
 
