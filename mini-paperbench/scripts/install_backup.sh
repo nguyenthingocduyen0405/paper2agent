@@ -27,13 +27,14 @@ LOCAL_REPO=/var/backups/paperagent/restic
 S3_REPO=s3:s3.$REGION.amazonaws.com/$BUCKET/backups/restic
 RESTIC_PASSWORD_FILE=$PASS
 AWS_DEFAULT_REGION=$REGION
+RESTIC_CACHE_DIR=/var/cache/paperagent-restic
 MIN_AGE_H=20
 PG_IMAGE=postgres:18-alpine
 CONF
 chmod 600 /etc/paperagent-backup.env
 # shellcheck disable=SC1091
 source /etc/paperagent-backup.env
-export RESTIC_PASSWORD_FILE AWS_DEFAULT_REGION
+export RESTIC_PASSWORD_FILE AWS_DEFAULT_REGION RESTIC_CACHE_DIR
 for repo in "$LOCAL_REPO" "$S3_REPO"; do
   restic -r "$repo" cat config >/dev/null 2>&1 || restic -r "$repo" init --quiet
 done

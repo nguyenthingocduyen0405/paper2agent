@@ -10,13 +10,21 @@
 #       건너뛴다(--force는 바로 한다).
 # 확인: 매번 restic check, 그리고 방금 만든 스냅숏에서 DB 덤프를 꺼내 pg_restore --list로 읽히는지 본다.
 # 결과: /data/web/backup_status.json (관리 화면이 보여 준다), journalctl -u paperagent-backup
+#
+# 되살리기(EC2에서 root로. 저장소는 S3 것이나 EC2 디스크 것, 또는 밖에 가져간 사본. 암호 파일이 있어야 한다):
+#   source /etc/paperagent-backup.env; export RESTIC_PASSWORD_FILE AWS_DEFAULT_REGION RESTIC_CACHE_DIR
+#   restic -r "$S3_REPO" snapshots                       # 스냅숏 목록
+#   restic -r "$S3_REPO" restore latest --target /tmp/r  # /tmp/r/var/backups/paperagent/stage/{db.dump,env,code.bundle}, /tmp/r/data/...
+#   DB: pg_restore --clean --if-exists --no-owner -d <DATABASE_URL의 DB> db.dump   (같은 메이저 버전, 예: docker postgres:18-alpine)
+#   데이터: /tmp/r/data/<폴더>를 /data/<폴더>로 되돌린다.  코드: git clone code.bundle paper2agent, 설정: env → mini-paperbench/.env
+#   EC2를 새로 만들면: 코드와 .env를 되살린 뒤 scripts/bootstrap.sh, 그다음 DB와 /data를 되돌린다.
 set -euo pipefail
 umask 077
 
 ENV_FILE=/etc/paperagent-backup.env
 # shellcheck disable=SC1090
-source "$ENV_FILE"   # SRC, DATA, LOCAL_REPO, S3_REPO, RESTIC_PASSWORD_FILE, AWS_DEFAULT_REGION, MIN_AGE_H, PG_IMAGE
-export RESTIC_PASSWORD_FILE AWS_DEFAULT_REGION   # S3 키는 EC2 인스턴스 프로파일(LabInstanceProfile)에서 restic이 가져온다
+source "$ENV_FILE"   # SRC, DATA, LOCAL_REPO, S3_REPO, RESTIC_PASSWORD_FILE, AWS_DEFAULT_REGION, RESTIC_CACHE_DIR, MIN_AGE_H, PG_IMAGE
+export RESTIC_PASSWORD_FILE AWS_DEFAULT_REGION RESTIC_CACHE_DIR   # S3 키는 EC2 인스턴스 프로파일(LabInstanceProfile)에서 restic이 가져온다
 STATUS="$DATA/web/backup_status.json"
 STAGE=/var/backups/paperagent/stage
 FORCE=${1:-}
