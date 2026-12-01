@@ -355,7 +355,7 @@ def write_report(results: dict, out: Path, server: str, run_at: str) -> None:
           "웹·큐·워커·쿠버네티스가 그 앞에서 버티는지를 본다.",
           "- 가상 사용자는 같은 관리자 계정으로 로그인한다(일반 사용자는 하루 작업 수 제한이 있어 시험 작업을 낼 수 없다).",
           "- 부하 발생기(k6)의 위치와 경로는 위 '대상'에 적었다. 서버와 같은 호스트면 네트워크 지연이 빠지고 CPU를 조금 나눠 쓴다.", ""]
-    (out / "REPORT.md").write_text("\n".join(L), encoding="utf-8")
+    (out / "REPORT.md").write_text("\n".join(L), encoding="utf-8", newline="\n")  # Windows에서도 LF
 
 
 def main() -> None:
@@ -378,7 +378,8 @@ def main() -> None:
         from datetime import datetime, timedelta, timezone
         first = min(json.loads((src / n / "times.json").read_text())["start"] for n in results)
         run_at = datetime.fromtimestamp(first, timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M KST")
-    (out / "summary.json").write_text(json.dumps(results, ensure_ascii=False, indent=1, default=str), encoding="utf-8")
+    (out / "summary.json").write_text(json.dumps(results, ensure_ascii=False, indent=1, default=str), encoding="utf-8",
+                                      newline="\n")
     write_report(results, out, args.server, run_at)
     print(f"wrote {out / 'REPORT.md'}")
 
