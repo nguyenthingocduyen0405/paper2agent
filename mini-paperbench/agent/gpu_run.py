@@ -36,6 +36,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from agent.llm import LLM
+from agent.run_check import add_missing_requirements, check_outputs
 
 JPU_URL = os.environ.get("JPUSHARE_URL", "https://share.jedutools.io").rstrip("/")
 POLL_SEC = 15
@@ -67,14 +68,24 @@ def norm(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+# nvidia-로 시작해도 CUDA 런타임 라이브러리가 아닌 일반 패키지. 예전에는 'nvidia-'로 시작하는 이름을 모두 JPUShare에 있다고
+# 보고 빼서, pynvml을 주는 nvidia-ml-py가 오프라인 실행 환경에 깔리지 않았다(2026-12-04 GPU 재실행에서 확인).
+NOT_CUDA_RUNTIME = {"nvidia-ml-py", "nvidia-ml-py3"}
+
+
+def _is_cuda_runtime(n: str) -> bool:
+    """torch가 끌어오는 CUDA 런타임 wheel(nvidia-cublas-cu12, nvidia-cudnn-cu13, cuda-bindings 등)."""
+    return (n.startswith("nvidia-") and n not in NOT_CUDA_RUNTIME) or n.startswith("cuda-")
+
+
 def is_preinstalled(name: str) -> bool:
     n = norm(name)
-    return n in PREINSTALLED or n.startswith("nvidia-") or n.startswith("cuda-")
+    return n in PREINSTALLED or _is_cuda_runtime(n)
 
 
 def is_cuda_protected(name: str) -> bool:
     n = norm(name)
-    return n in CUDA_PROTECTED or n.startswith("nvidia-") or n.startswith("cuda-")
+    return n in CUDA_PROTECTED or _is_cuda_runtime(n)
 
 
 # ---------------------------------------------------------------- JPUShare API
@@ -569,6 +580,8 @@ Rules:
   do not fake or hard-code results, do not replace real data with made-up data.
 - If the failure needs internet (downloading a dataset or a model) or is not caused by the code, set fixable=false
   and return no changes.
+- The run may have exited with code 0 while experiments failed inside (an exception caught and skipped, empty result
+  files). Then fix the cause of that failure, and make sure failures stop the script instead of being swallowed.
 - For an out-of-memory error you may reduce the batch size or use gradient accumulation.
 - Return the complete new content of each file you change (at most 6 files). Paths are relative to the codebase root.
   Never touch files under .paperagent/.
@@ -580,7 +593,8 @@ def _tail(text: str, lines: int, chars: int) -> str:
     return out[-chars:]
 
 
-def fix_with_llm(llm: LLM, code: Path, attempt_dir: Path, minutes: int, state: str) -> dict:
+def fix_with_llm(llm: LLM, code: Path, attempt_dir: Path, minutes: int, state: str, reason: str = "") -> dict:
+    """reason: 종료 코드는 0이었지만 결과 확인(agent/run_check.py)에 실패한 이유. 있으면 LLM에게 그대로 알린다."""
     log_text = read_text(attempt_dir / "reproduce.log") or read_text(attempt_dir / "logs" / "stdout.log")
     err_text = read_text(attempt_dir / "logs" / "stderr.log")
     pip_text = read_text(attempt_dir / "pip.log")
@@ -594,8 +608,15 @@ def fix_with_llm(llm: LLM, code: Path, attempt_dir: Path, minutes: int, state: s
     for rel in ("reproduce.sh",):
         if (code / rel).is_file() and rel not in mentioned:
             mentioned.append(rel)
+    from_traceback = any(m.endswith(".py") for m in mentioned)
+    if not from_traceback:
+        # 실패를 삼킨 실행은 Traceback이 없어 어느 파일인지 알 수 없다. 그때는 소스 파일을 작은 것부터 넣어
+        # 고치는 LLM이 reproduce.sh만 보고 고치지 않게 한다(2026-12-04: "소스 파일 내용을 볼 수 없어 reproduce.sh만 수정")
+        srcs = sorted((p for p in code.rglob("*.py") if not any(part in SKIP_DIRS for part in p.relative_to(code).parts)),
+                      key=lambda p: p.stat().st_size)
+        mentioned = [p.relative_to(code).as_posix() for p in srcs][:12] + mentioned
     files, total = [], 0
-    for rel in mentioned[-6:]:
+    for rel in (mentioned[-6:] if from_traceback else mentioned):
         body = read_text(code / rel)[:40_000]
         total += len(body)
         if total > 120_000:
@@ -604,8 +625,10 @@ def fix_with_llm(llm: LLM, code: Path, attempt_dir: Path, minutes: int, state: s
     orig_req = read_text(code / "requirements.txt")
     messages = [
         {"role": "system", "content": FIX_SYSTEM.format(minutes=minutes, datasets=BUNDLED_DATASET_NAMES)},
-        {"role": "user", "content": f"JPUShare final state: {state}\n\nFiles in the codebase:\n{tree}\n\n"
-                                    f"requirements.txt:\n{orig_req[:3000]}"},
+        {"role": "user", "content": f"JPUShare final state: {state}\n"
+                                    + (f"The script exited with code 0, but PaperAgent's check of the outputs failed: {reason}\n"
+                                       if reason else "")
+                                    + f"\nFiles in the codebase:\n{tree}\n\nrequirements.txt:\n{orig_req[:3000]}"},
         {"role": "user", "content": f"End of the run log (stdout and stderr of reproduce.sh):\n<log>\n"
                                     f"{_tail(log_text, 200, 15_000)}\n</log>"
                                     + (f"\n\nstderr:\n<stderr>\n{_tail(err_text, 80, 6000)}\n</stderr>" if err_text.strip() else "")
@@ -756,6 +779,10 @@ def main() -> int:
         save_status(state="preparing", attempt=n)
         if (base / "cancel").exists():
             return finish("cancelled", "사용자가 실행을 취소했습니다.", attempt_dir)
+        # requirements.txt를 코드의 import와 맞춘다(LLM이 쓴 목록에 빠진 패키지가 있으면 오프라인 실행이 실패한다)
+        added = add_missing_requirements(code)
+        if added:
+            log(f"requirements.txt: added packages imported by the code but not listed: {added}")
         req_text = read_text(code / "requirements.txt")
         keep, dropped, unsupported = split_requirements(req_text)
         try:
@@ -778,7 +805,8 @@ def main() -> int:
         except Exception as e:
             return finish("error", f"JPUShare에 제출하지 못했습니다: {str(e)[-300:]}", attempt_dir)
         rec = {"n": n, "jpushare_id": jid, "state": "SUBMITTED", "submitted_at": time.time(), "started_at": None,
-               "finished_at": None, "packages": names, "unavailable": failed + unsupported, "fix": None}
+               "finished_at": None, "packages": names, "unavailable": failed + unsupported, "fix": None,
+               "requirements_added": added}
         status["attempts"].append(rec)
         save_status(state="queued")
         log(f"attempt {n}: submitted {jid}")
@@ -829,14 +857,16 @@ def main() -> int:
         save_status(state="checking")
 
         if state == "SUCCEEDED":
-            from agent.cpu_run import _check_manifest
-            manifest_ok, manifest_err = _check_manifest(attempt_dir / "files")
-            if manifest_ok:
-                return finish("succeeded", f"{n}번째 실행에서 끝까지 실행했습니다.", attempt_dir)
+            # 종료 코드 0을 그대로 믿지 않는다: 결과 파일, 삼킨 오류, manifest를 밖에서 확인한다(agent/run_check.py).
+            # 통과하지 못하면 오류로 끝난 실행처럼 고치기 단계로 보낸다.
+            outputs_ok, why = check_outputs(attempt_dir / "files", log_text)
+            if outputs_ok:
+                return finish("succeeded", f"{n}번째 실행에서 끝까지 실행했고 결과 파일을 확인했습니다.", attempt_dir)
             rec["state"] = "FAILED_RUNTIME"
-            rec["error"] = manifest_err
+            rec["error"] = f"종료 코드는 0이었지만 결과 확인에 실패했습니다: {why}"
+            rec["silent_failure"] = True
             state = "FAILED_RUNTIME"
-            log(f"attempt {n}: fake exit 0 rejected by manifest contract ({manifest_err})")
+            log(f"attempt {n}: exit 0 rejected by the output check ({why})")
         if state == "CANCELLED":
             return finish("cancelled", "사용자가 실행을 취소했습니다.", attempt_dir)
         if rec["time_limit"]:
@@ -845,10 +875,12 @@ def main() -> int:
         if state not in FIXABLE:
             return finish("failed", f"JPUShare 작업이 {state}로 끝났습니다. {rec.get('error', '')}".strip(), attempt_dir)
         if n > args.max_fixes:
-            return finish("failed", f"{n}번 실행했지만 오류가 남았습니다.", attempt_dir)
+            return finish("failed", f"{n}번 실행했지만 오류가 남았습니다."
+                          + (f" {rec['error']}" if rec.get("silent_failure") else ""), attempt_dir)
         save_status(state="fixing")
         try:
-            fix = fix_with_llm(llm, code, attempt_dir, args.minutes, state)
+            fix = fix_with_llm(llm, code, attempt_dir, args.minutes, state,
+                               reason=rec.get("error", "") if rec.get("silent_failure") else "")
         except Exception as e:
             return finish("failed", f"오류를 고치지 못했습니다(LLM 호출 실패: {str(e)[:200]}).", attempt_dir)
         rec["fix"] = fix

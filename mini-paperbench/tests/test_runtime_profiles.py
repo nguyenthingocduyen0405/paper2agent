@@ -50,7 +50,7 @@ def test_cpu_run_success_manifest_contract_and_failure(tmp_path: Path):
     (sub_ok / "run.py").write_text(
         "from pathlib import Path\n"
         "Path('results').mkdir(exist_ok=True)\n"
-        "Path('results/metrics.json').write_text('{\"ok\": true}')\n"
+        "Path('results/metrics.json').write_text('{\"ok\": true, \"runtime_sec\": 0.12}')\n"
         "print('cpu-run ok')\n",
         encoding="utf-8",
     )

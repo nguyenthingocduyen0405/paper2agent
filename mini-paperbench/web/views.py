@@ -653,8 +653,10 @@ def _tree_leaves(node: dict) -> list[dict]:
     return [leaf for child in node["sub_tasks"] for leaf in _tree_leaves(child)]
 
 
-def _report_areas(job: dict, rows: list[dict]) -> list[dict]:
-    """채점 기준의 최상위 영역마다 이름, 종류별 항목 수, 검증한 항목의 충족과 미충족."""
+def _report_areas(job: dict, rows: list[dict], ex_rows: list[dict] | None = None) -> list[dict]:
+    """채점 기준의 최상위 영역마다 이름, 종류별 항목 수, 검증한 항목의 충족과 미충족.
+    ex_rows(실행과 결과 확인 항목의 판정)를 주면 영역마다 그 미충족 수(ex_failed)도 센다. 영역의 rows는 코드 구현 항목만 둔다
+    (부록 A의 표). 요약에서 '모든 항목을 충족한 영역'을 고를 때 두 종류를 함께 봐야 실행에서 실패한 영역이 빠지지 않는다."""
     try:
         root = json.loads((Path(job["paper_dir"]) / "rubric.json").read_text())
     except (OSError, ValueError):
@@ -682,6 +684,12 @@ def _report_areas(job: dict, rows: list[dict]) -> list[dict]:
             i = other
             areas[i]["total"] += 1
         areas[i]["rows"].append(x)
+    for a in areas:
+        a["ex_failed"] = 0
+    for x in ex_rows or []:
+        i = where.get(x["id"])
+        if i is not None and not x["error"] and not x["score"]:
+            areas[i]["ex_failed"] += 1
     for n, a in enumerate(areas, 1):
         ok = [x for x in a["rows"] if not x["error"]]
         a.update(n=n, judged=len(ok), passed=sum(x["score"] for x in ok), errors=len(a["rows"]) - len(ok),
@@ -797,7 +805,11 @@ def report_md(job: dict) -> str | None:
     gv = gpu_view(job)
     ran = bool(gv and gv.get("attempts"))
     ex = gv.get("exec") if ran else None
-    areas = _report_areas(job, rows)
+    # 실행과 결과 확인 항목도 요약, 확인 수준, 영역 판단에 함께 센다. 코드 구현 항목만 세면 실행에서 실패한 작업의 요약이
+    # '충족하지 못한 항목이 없습니다'가 된다(2026-12-03 점검: GPU를 실행한 보고서 6개 모두).
+    ex_rows = ex["rows"] if ex else []
+    ex_failed = [x for x in ex_rows if not x["error"] and not x["score"]]
+    areas = _report_areas(job, rows, ex_rows)
     judged_all = not job.get("judge_category")  # 코드 구현 항목이 없는 기준이면 전체를 검증했다
     target = "항목" if judged_all else "코드 구현 항목"
     limited = f"(실험용 설정에 따라 앞에서부터 {job['limit']}개만)" if job.get("limit") else ""
@@ -840,8 +852,8 @@ def report_md(job: dict) -> str | None:
     if ex:
         result += (f" GPU 실행으로 검증한 항목은 실행 {ex['exec_judged']}개 중 {ex['exec_passed']}개, "
                    f"결과 확인 {ex['res_judged']}개 중 {ex['res_passed']}개 충족.")
-    full = [a for a in areas if a["judged"] and not a["failed"] and not a["errors"]]
-    weak = [a for a in areas if a["failed"]]
+    full = [a for a in areas if a["judged"] and not a["failed"] and not a["errors"] and not a["ex_failed"]]
+    weak = [a for a in areas if a["failed"] or a["ex_failed"]]
     L += ["## 1. 재현 요약", "",
           f"- 재현 범위: 논문의 핵심 기여를 {len(areas)}개 영역, {total}개 항목으로 나눴습니다. "
           f"그중 {target} {len(rows)}개를 자동 검증했습니다{limited}.",
@@ -849,21 +861,41 @@ def report_md(job: dict) -> str | None:
           f"- 결과: {result}"]
     L.append(f"- 잘 된 부분: 모든 항목을 충족한 영역 {len(full)}개" if full else "- 잘 된 부분: 모든 항목을 충족한 영역은 없습니다.")
     L += [f"  - 영역 {a['n']}. {_short(a['name'])}" for a in full]
-    if failed_rows:
-        L.append(f"- 부족한 부분: 충족하지 못한 항목 {len(failed_rows)}개"
-                 f"({_gap(res['partial'], res['unmet'], res['graded3'])}). 표는 4.2, 판단 이유는 4.3에 있습니다.")
-        L += [f"  - 영역 {a['n']}. {_short(a['name'])} ({_gap(a['partial'], a['unmet'], res['graded3'])})" for a in weak]
+    if failed_rows or ex_failed:
+        kinds = []
+        if failed_rows:
+            kinds.append(f"코드 구현 {len(failed_rows)}개({_gap(res['partial'], res['unmet'], res['graded3'])})")
+        if ex_failed:
+            n_exec = sum(1 for x in ex_failed if x.get("category") == "Code Execution")
+            kinds += [s for s in (f"실행 {n_exec}개" if n_exec else "",
+                                  f"결과 확인 {len(ex_failed) - n_exec}개" if len(ex_failed) > n_exec else "") if s]
+        where_ = ("코드 구현은 4.2와 4.3" if failed_rows else "") + (", " if failed_rows and ex_failed else "") + \
+                 ("실행과 결과 확인은 4장의 GPU 실행 판정표" if ex_failed else "")
+        L.append(f"- 부족한 부분: 충족하지 못한 항목 {len(failed_rows) + len(ex_failed)}개({', '.join(kinds)}). {where_}에 있습니다.")
+        for a in weak:
+            parts = ([_gap(a["partial"], a["unmet"], res["graded3"])] if a["failed"] else []) + \
+                    ([f"실행과 결과 확인 {a['ex_failed']}개"] if a["ex_failed"] else [])
+            L.append(f"  - 영역 {a['n']}. {_short(a['name'])} ({', '.join(parts)})")
     else:
         L.append("- 부족한 부분: 충족하지 못한 항목이 없습니다.")
 
     L += ["", "### 확인 수준", "",
-          "ACM 아티팩트 배지의 구분을 따라, 코드가 갖춰졌는지, 실행되는지, 논문 결과가 다시 나오는지를 나눠 적었습니다.", "",
+          "ACM 아티팩트 배지의 구분을 본떠, 코드가 갖춰졌는지, 실행되는지, 논문 결과가 다시 나오는지를 나눠 적었습니다. "
+          "ACM 배지를 받은 것은 아닙니다. 논문만 읽고 새로 쓴 코드이므로 ACM의 용어로는 재현(Reproduced)이 아니라 "
+          "독립 재현(Replicated)에 해당합니다.", "",
           "| 수준 | 결과 | 확인한 방법 |", "|---|---|---|",
           f"| 코드 구현 | {res['passed']}/{res['judged']} 충족"
           + (f" (부분 충족 {res['partial']})" if res["partial"] else "") + " | LLM 검증기가 코드를 읽고 항목별로 판단 |"]
     if ran:
-        L.append(f"| 실행 | {gv['final']} | 공용 GPU에서 최대 {gv['minutes']}분 실행 |")
-        L.append("| 논문 결과 재현 | " + (f"실행과 결과 확인 항목 {ex['passed']}/{ex['judged']} 충족" if ex else "확인 안 함")
+        # 실행 수준은 프로그램의 종료 상태가 아니라 실행 항목의 판정으로 정한다. 종료 코드 0이어도 실험이 실패할 수 있다.
+        exit_note = f"프로그램 종료: {gv['final']}"
+        if ex and ex["exec_judged"]:
+            L.append(f"| 실행 | 실행 항목 {ex['exec_passed']}/{ex['exec_judged']} 충족 ({exit_note}) | "
+                     f"공용 GPU에서 최대 {gv['minutes']}분 실행한 기록을 LLM 검증기가 항목별로 판단 |")
+        else:
+            L.append(f"| 실행 | 판정 전 ({exit_note}) | 공용 GPU에서 최대 {gv['minutes']}분 실행 |")
+        L.append("| 논문 결과 재현 | " + (f"결과 확인 항목 {ex['res_passed']}/{ex['res_judged']} 충족" if ex and ex["res_judged"]
+                                         else "확인 안 함")
                  + " | 실행 기록과 결과 파일로 판단. 논문 수치와의 자세한 비교는 직접 확인 |")
     else:
         L += ["| 실행 | 확인 안 함 | 코드를 실행하지 않음 |",
@@ -937,7 +969,8 @@ def report_md(job: dict) -> str | None:
         L += _table(["#", "판정", "평가 기준", "판단 이유"],
                     [[x["n"], x["v_label"], _short(x["requirements"], 200), _short(x["reason"], 400)] for x in failed_rows])
     else:
-        L.append("충족하지 못한 항목이 없습니다.")
+        L.append("코드 구현 항목은 모두 충족했습니다."
+                 + (f" 실행과 결과 확인에서 충족하지 못한 항목 {len(ex_failed)}개는 GPU 실행 판정표에 있습니다." if ex_failed else ""))
     if error_rows:
         L += ["", "검증하지 못한 항목입니다.", ""]
         L += _table(["#", "평가 기준", "오류"], [[x["n"], _short(x["requirements"], 200), _short(x["error"], 200)] for x in error_rows])
@@ -970,7 +1003,9 @@ def report_md(job: dict) -> str | None:
         L.append("")
     if ran:
         L += [f"### 4.{sub} GPU 실행", "",
-              f"결과: {gv['final']}. {gv.get('message') or ''}".rstrip(), ""]
+              f"프로그램 종료: {gv['final']}. {gv.get('message') or ''}".rstrip()
+              + (f" 실행이 실제로 되었는지는 아래 판정표의 실행 항목({ex['exec_passed']}/{ex['exec_judged']} 충족)으로 판단합니다."
+                 if ex and ex["exec_judged"] else ""), ""]
         earlier = [e for e in job.get("events") or [] if e.get("text", "").startswith("GPU 실행이 끝났습니다")][:-1]
         if earlier:
             L += [f"GPU 실행은 이번이 {len(earlier) + 1}번째입니다. 이 보고서는 마지막 실행을 다룹니다. 앞선 실행의 결과는 다음과 같습니다.", ""]

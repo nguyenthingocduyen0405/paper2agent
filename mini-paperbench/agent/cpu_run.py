@@ -42,31 +42,6 @@ def _snapshot(root: Path) -> dict[str, str]:
     return snap
 
 
-def _check_manifest(code_dir: Path) -> tuple[bool, str]:
-    """선택적 실행 계약 파일(manifest.json)이 있으면 실패한 필수 실험이 없는지 검증한다.
-
-    반환: (ok, reason)
-    """
-    for rel in ("results/manifest.json", "manifest.json"):
-        p = code_dir / rel
-        if not p.is_file():
-            continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-        except ValueError as e:
-            return False, f"{rel} 형식이 올바른 JSON이 아닙니다: {e}"
-        exps = data.get("experiments") if isinstance(data, dict) else None
-        if isinstance(exps, list):
-            failed = [
-                str(x.get("name") or f"#{i + 1}")
-                for i, x in enumerate(exps)
-                if isinstance(x, dict) and str(x.get("status", "")).lower() in ("failed", "error")
-            ]
-            if failed:
-                return False, f"{rel}에 실패한 실험이 기록되어 있습니다: {', '.join(failed[:5])}"
-    return True, ""
-
-
 def run_cpu_job(
     *,
     run_id: str,
@@ -250,11 +225,16 @@ def run_cpu_job(
         rec["error"] = f"종료 코드 {exit_code}(으)로 끝났습니다."
         return finish("failed", f"격리 CPU 실행 중 오류가 발생했습니다(종료 코드 {exit_code}).", rec, outputs, True)
 
-    manifest_ok, manifest_err = _check_manifest(code)
-    if not manifest_ok:
+    # 종료 코드 0을 그대로 믿지 않는다: 결과 파일, 삼킨 오류, manifest를 밖에서 확인한다(agent/run_check.py, GPU 실행과 같은 기준)
+    from agent.run_check import check_outputs
+    log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    outputs_ok, why = check_outputs(attempt_files, log_text, outputs[:MAX_OUTPUT_FILES],
+                                    require_numbers=profile != "formal-proof")
+    if not outputs_ok:
         rec["state"] = "FAILED_RUNTIME"
-        rec["error"] = manifest_err
-        return finish("failed", f"종료 코드는 0이었지만 실행 계약 검증에 실패했습니다: {manifest_err}", rec, outputs, True)
+        rec["error"] = f"종료 코드는 0이었지만 결과 확인에 실패했습니다: {why}"
+        rec["silent_failure"] = True
+        return finish("failed", rec["error"], rec, outputs, True)
 
     rec["state"] = "SUCCEEDED"
     return finish("succeeded", f"격리 CPU({profile})에서 끝까지 실행했습니다.", rec, outputs, True)

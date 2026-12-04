@@ -15,7 +15,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-TAG=$(git rev-parse --short HEAD)   # 이미지 태그 = 커밋 해시 (latest를 쓰지 않는다)
+# 이미지 태그 = 커밋 해시 (latest를 쓰지 않는다). 커밋하지 않은 변경을 올릴 때는 TAG=<이름>을 앞에 붙여 구분한다
+TAG=${TAG:-$(git rev-parse --short HEAD)}
 KUBECTL="sudo k3s kubectl"
 step() { echo; echo "=== $* ==="; }
 # ConfigMap의 LLM_BASE_URL이 claude-bridge를 가리키면 브리지도 띄운다
@@ -40,6 +41,22 @@ else
   echo "skip: k3s installed"
 fi
 until $KUBECTL get nodes 2>/dev/null | grep -q " Ready"; do echo "waiting for node..."; sleep 5; done
+
+# 2b. AppArmor: Ubuntu 24.04+의 kernel.apparmor_restrict_unprivileged_unconfined=1이면 컨테이너 시작 때 containerd 프로필이
+# 'cri-containerd.apparmor.d//&unconfined'로 겹쳐 붙는데, containerd 프로필의 signal 규칙이 이 이름과 맞지 않아 컨테이너 안의
+# 프로세스가 자기 자식에게도 신호를 못 보낸다(kill/terminate가 EACCES). 그래서 pip 시간 제한, CPU 실행의 시간 제한과 취소가
+# 듣지 않고 Job이 멈췄다('[Errno 13] Permission denied', 2026-12-04 원인 확인). 0으로 두면 컨테이너는 원래 containerd 프로필로
+# 그대로 격리된다. 이미 떠 있는 Pod는 다시 시작해야 적용된다.
+APPARMOR_CONF='kernel.apparmor_restrict_unprivileged_unconfined = 0'
+apply_apparmor_sysctl() {  # $1: 명령 앞에 붙일 원격 실행(비면 이 노드). 내용은 stdin으로 보내 따옴표가 ssh에서 깨지지 않게 한다
+  printf '%s\n%s\n' "# PaperAgent: see scripts/bootstrap.sh step 2b" "$APPARMOR_CONF" \
+    | $1 sudo tee /etc/sysctl.d/99-paperagent-apparmor.conf >/dev/null \
+    && $1 sudo sysctl -q -p /etc/sysctl.d/99-paperagent-apparmor.conf \
+    || echo "warn: could not set the AppArmor sysctl ($1)"
+}
+if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_unconfined ]; then
+  apply_apparmor_sysctl ""
+fi
 
 # 3. 이미지: docker로 빌드해서 k3s(containerd)에 직접 넣는다. 레지스트리가 필요 없다.
 step "3/6 images (tag $TAG)"
@@ -69,7 +86,7 @@ if [ "$USE_BRIDGE" = 1 ] && [ -n "$LLM_NODE" ]; then
   BRIDGE_IMAGE_THERE=0
   if ! $NODE_SSH true 2>/dev/null; then
     echo "warn: LLM node $LLM_NODE unreachable; claude-bridge will run on this node"
-  elif $NODE_SSH "sudo k3s ctr images ls -q" | grep -q "paperbench/claude-bridge:$TAG"; then
+  elif apply_apparmor_sysctl "$NODE_SSH" && $NODE_SSH "sudo k3s ctr images ls -q" | grep -q "paperbench/claude-bridge:$TAG"; then
     echo "skip: claude-bridge:$TAG already on $LLM_NODE"
     BRIDGE_IMAGE_THERE=1
   elif sudo docker save "paperbench/claude-bridge:$TAG" | $NODE_SSH "sudo k3s ctr images import -"; then

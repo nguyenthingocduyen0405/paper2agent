@@ -66,9 +66,11 @@ def test_read_submission_filters_extensions_and_skip_dirs(tmp_path: Path):
     assert "._hidden.py" not in code_text
     assert ".git" not in code_text
 
+    # 결과 확인 항목은 결과 파일과 함께 코드도 읽는다(숫자를 계산했는지 적어 넣었는지 보려고)
     res_text = judge.read_submission(tmp_path, "Result Analysis")
     assert "<FILE:metrics.csv>" in res_text
-    assert "train.py" not in res_text
+    assert "<FILE:train.py>" in res_text
+    assert ".git" not in res_text
 
 
 def test_build_messages_reproduce_log_inclusion(tmp_path: Path):

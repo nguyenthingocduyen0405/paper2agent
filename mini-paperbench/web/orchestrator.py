@@ -358,6 +358,35 @@ def _finish_prepare(job: dict) -> None:
     store.add_event(job, "논문 준비를 마쳤습니다")
 
 
+def _no_experiments(paper_dir: Path) -> str:
+    """자동 설계한 채점 기준에 실행(Code Execution) 항목이 하나도 없으면(서베이, 이론, 입장 논문) 그 이유. 아니면 빈 문자열.
+    실행할 것이 없는데 결과 확인 항목만 있는 기준(서베이: 문헌의 수치를 옮겨 적는 항목)도 같은 경우로 본다.
+    이런 논문은 재현할 실험이 없어서 코드를 쓰고 검증해도 의미가 없다. 2026-12 측정에서 서베이 논문 하나가 코드 구현 항목
+    149개를 만들고 약 2,900만 토큰을 썼다. 논문 준비 단계의 LLM이 이미 판단한 결과(채점 기준)를 그대로 쓰므로 추가 비용이 없다.
+    사람이 준 채점 기준(PaperBench 예제 등)은 건드리지 않는다."""
+    try:
+        meta = json.loads((paper_dir / "meta.json").read_text())
+        root = json.loads((paper_dir / "rubric.json").read_text())
+    except (OSError, ValueError):
+        return ""
+    if not meta.get("rubric_generated"):
+        return ""
+    cats: dict[str, int] = {}
+
+    def walk(n: dict) -> None:
+        kids = n.get("sub_tasks") or []
+        if not kids:
+            cats[n.get("task_category") or ""] = cats.get(n.get("task_category") or "", 0) + 1
+        for c in kids:
+            walk(c)
+    walk(root)
+    if cats.get("Code Execution", 0) > 0:
+        return ""
+    reasons = "; ".join(f"{x.get('part', '')}: {x.get('reason', '')}" for x in root.get("out_of_scope") or [])[:600]
+    return ("이 논문에는 코드로 다시 해 볼 실험이 없어 재현 작업을 멈췄습니다(채점 기준에 코드를 실행해 확인할 항목이 0개). "
+            "서베이, 이론, 입장 논문은 재현 대상이 아닙니다." + (f" 채점 기준을 설계할 때 뺀 부분: {reasons}" if reasons else ""))
+
+
 def _cancel(job: dict) -> None:
     """웹에서 취소를 요청했다: 이 작업의 쿠버네티스 Job을 지우고 judge 워커를 놓아준다.
     코드를 고치던 중이면 고치기 전 코드와 첫 검증 결과로 마친다(그 Pod가 완전히 멈춘 뒤에 되돌린다)."""
@@ -425,6 +454,9 @@ def step(job: dict, busy: dict) -> None:
             _finish_prepare(job)
             job.update(stage="queued", prepare_finished_at=time.time())
             records.after_prepare(job)
+            why = _no_experiments(paper_dir)
+            if why:
+                _fail(job, why)
         elif state == "failed":
             _save_log(job, prepare_job(job), "prepare.log")
             if _quota_stop(job, busy, prepare_job(job), "prepare_wait", "채점 기준 설계"):

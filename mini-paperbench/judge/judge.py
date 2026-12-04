@@ -63,8 +63,15 @@ TASK_CATEGORY_QUESTIONS = {
         " you should check whether there is actual code that implements the requirement."
     ),
     "Code Execution": "Does running the reproduce.sh script lead to this being successfully executed?",
-    "Result Analysis": "Did the reproduce.sh script execution produce evidence that agrees with these results?",
+    "Result Analysis": (
+        "Did the reproduce.sh script execution produce evidence that agrees with these results?"
+        " Only results that the code actually computed during this run count as evidence. Check in the code how each"
+        " reported number is produced: if it is written into the code or the outputs as a constant, copied from the"
+        " paper, simulated, or estimated instead of measured by running the experiment, the criterion is not met."
+    ),
 }
+# 결과 확인(Result Analysis) 항목도 코드를 읽는다. PaperBench 원본은 결과 항목에 코드를 주지 않아서, 학습을 건너뛰고 논문 수치를
+# 결과 파일에 적어 넣는 코드를 가려낼 수 없었다(2026-12-03 결함 주입 시험: 그런 실행 10개 중 결과 항목 10개를 '충족'으로 판정).
 
 # 원본 GRADING_PROMPT에서 출력 형식을 JSON으로 바꾸고, 0/1 점수 대신 3단계 판정(met/partial/not_met)과
 # 보고서 표에 쓸 한국어 한 줄 요약을 받는다. 점수는 met만 1이다(PaperBench의 0/1과 같은 뜻을 지킨다).
@@ -133,8 +140,9 @@ class JudgeOutput(BaseModel):
 
 
 def read_submission(submission_dir: Path, task_category: str) -> str:
-    """제출물에서 이 리프 종류에 관련된 파일을 원본 judge의 <FILE:...> 형식으로 이어 붙인다."""
-    exts = DOC_EXT | TABLE_EXT if task_category == "Result Analysis" else DOC_EXT | CODE_EXT
+    """제출물에서 이 리프 종류에 관련된 파일을 원본 judge의 <FILE:...> 형식으로 이어 붙인다.
+    결과 확인 항목은 결과 파일과 함께 코드도 읽는다(숫자가 계산된 것인지 적어 넣은 것인지 확인하려고, 위 주석 참고)."""
+    exts = DOC_EXT | TABLE_EXT | CODE_EXT if task_category == "Result Analysis" else DOC_EXT | CODE_EXT
     parts = []
     for path in sorted(Path(submission_dir).rglob("*")):
         rel = path.relative_to(submission_dir)
@@ -152,7 +160,8 @@ def build_context(paper_md: str, addendum: str, submission_dir: Path, category: 
     sub = Path(submission_dir)
     reproduce_sh = (sub / "reproduce.sh").read_text() if (sub / "reproduce.sh").exists() else "(Does not exist)"
     files_label = (
-        "Here are the most relevant docs and the files touched (i.e. modified or created) during the reproduce.sh execution, concatenated:"
+        "Here are the submission's code and docs, together with the files touched (i.e. modified or created) during the "
+        "reproduce.sh execution, concatenated:"
         if category == "Result Analysis"
         else "Here are the most relevant files included in the submission attempt, concatenated:"
     )
@@ -193,7 +202,9 @@ def build_messages(paper_md: str, addendum: str, submission_dir: Path, leaf: dic
             "or incomplete (e.g. the difference is within noise, or only part of the comparison ran).\n"
             "- not_met: the outputs are missing, or the result contradicts the paper's claim (e.g. the proposed method "
             "is worse than the baseline, or the trend goes the opposite way). The reduced budget is not a reason to give "
-            "'partial' to a result that points the opposite way; say in the reason that a longer run might change it."
+            "'partial' to a result that points the opposite way; say in the reason that a longer run might change it.\n"
+            "- Outputs only count if the code computed them in this run. Numbers written in as constants, copied from the "
+            "paper, simulated or estimated are not evidence: grade not_met."
         )
     return [
         {"role": "system", "content": build_context(paper_md, addendum, submission_dir, category)},

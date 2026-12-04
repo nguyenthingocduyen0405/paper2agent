@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 from pathlib import Path
 
@@ -89,6 +90,9 @@ def test_gpu_run_split_requirements_and_preinstalled():
     assert gpu_run.is_preinstalled("torch")
     assert gpu_run.is_preinstalled("NVIDIA_cublas_cu12")
     assert not gpu_run.is_preinstalled("scipy")
+    # nvidia-ml-py(pynvml)는 CUDA 런타임이 아니라 일반 패키지라 wheel로 가져가야 한다
+    assert not gpu_run.is_preinstalled("nvidia-ml-py") and not gpu_run.is_cuda_protected("nvidia_ml_py")
+    assert gpu_run.split_requirements("nvidia-ml-py>=11.470\n")[0] == ["nvidia-ml-py>=11.470"]
 
     req = """
     # comment
@@ -201,3 +205,24 @@ def test_gpu_run_cifar100_bundled_and_unbundled_datasets_reported(tmp_path: Path
     assert "CIFAR100" in gpu_run.SITE_CUSTOMIZE_PY
     prompt = gpu_run.FIX_SYSTEM.format(minutes=30, datasets=gpu_run.BUNDLED_DATASET_NAMES)
     assert "CIFAR100" in prompt and "not a missing download" in prompt
+
+
+def test_fix_context_includes_sources_when_failures_were_swallowed(tmp_path: Path):
+    """Traceback이 없는 실패(삼킨 오류)에도 고치는 LLM이 소스 파일을 본다."""
+    code = tmp_path / "code"
+    (code / "src").mkdir(parents=True)
+    (code / "src" / "run.py").write_text("def main():\n    try:\n        1/0\n    except Exception:\n        pass\n", encoding="utf-8")
+    (code / "reproduce.sh").write_text("python src/run.py\n", encoding="utf-8")
+    attempt = tmp_path / "attempt"
+    attempt.mkdir()
+    (attempt / "reproduce.log").write_text("FAILED: job A\n[paperagent] reproduce.sh exit code 0\n", encoding="utf-8")
+    seen = {}
+
+    class FakeLLM:
+        def chat(self, step, messages, response_format=None):
+            seen["text"] = "\n".join(m["content"] for m in messages)
+            return json.dumps({"diagnosis": "x", "fixable": False, "changes": []})
+
+    gpu_run.fix_with_llm(FakeLLM(), code, attempt, 30, "FAILED_RUNTIME", reason="로그에 오류 줄이 1개")
+    assert "<FILE:src/run.py>" in seen["text"] and "<FILE:reproduce.sh>" in seen["text"]
+    assert "PaperAgent's check of the outputs failed" in seen["text"]

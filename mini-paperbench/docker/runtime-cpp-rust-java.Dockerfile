@@ -18,7 +18,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # 비루트 사용자(UID 1000)로 실행해 호스트·컨테이너 격리를 유지한다
 RUN pip install --no-cache-dir numpy scipy matplotlib pandas pytest \
     && useradd -m -u 1000 -s /bin/bash runner
-COPY agent/cpu_run.py /app/agent/cpu_run.py
+# cpu_run은 실행 뒤 결과 확인(agent/run_check.py, 표준 라이브러리만 씀)을 GPU 실행과 같은 기준으로 한다
+COPY agent/cpu_run.py agent/run_check.py /app/agent/
 RUN touch /app/agent/__init__.py && chown -R runner:runner /app
 
 USER runner

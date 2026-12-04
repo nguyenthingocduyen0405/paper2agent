@@ -25,6 +25,7 @@ from pathlib import Path, PurePosixPath
 from pydantic import BaseModel, Field
 
 from agent.llm import LLM, MAX_CALLS
+from agent.run_check import add_missing_requirements
 from safety.untrusted import CODE_NOTE, PAPER_NOTE, clean_text
 
 SYSTEM = """You are an expert ML research engineer. Your job is to reproduce a research paper by writing a complete, runnable codebase.
@@ -305,6 +306,11 @@ Respond with exactly ONE fenced code block containing the whole file, and nothin
                 continue
             self._write_file("P5", path, instruction)
             self.log(f"P5 wrote {path}")
+        if self.profile not in ("cpp-rust-java", "formal-proof"):
+            # LLM이 쓴 requirements.txt를 코드의 import와 맞춘다(빠진 패키지는 오프라인 GPU 실행에서 실패한다)
+            added = add_missing_requirements(self.sub)
+            if added:
+                self.log(f"P5 requirements.txt: added packages imported by the code but not listed: {added}")
         (self.sub / "reproduce.sh").chmod(0o755)
 
 
