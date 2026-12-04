@@ -1,13 +1,14 @@
 {# GPU 실행 카드: 작업 상세(_live.html)의 본문 칸. gpu = views.gpu_view(job) #}
+{% set base = share_base or ('/jobs/' ~ job.id) %}
 {% if gpu and gpu.status != 'self' %}
 <div class="card" id="gpu-card">
   <div class="cardhead">
-    <h2>GPU 실행</h2>
+    <h2>{% if gpu.profile_kind == 'cpu' %}격리 CPU 실행 ({{ gpu.profile_short }}){% else %}GPU 실행{% endif %}</h2>
     <span class="badge {{ gpu.cls }}">{{ gpu.label }}</span>
   </div>
-  <p class="small muted">학교 공용 GPU(JPUShare, {{ gpu.tier }})에서 <code>reproduce.sh</code>를 최대 {{ gpu.minutes }}분 동안 실행합니다.
+  <p class="small muted">{% if gpu.profile_kind == 'cpu' %}네트워크가 차단된 격리 CPU 컨테이너({{ gpu.profile_label }})에서 <code>reproduce.sh</code>를 최대 {{ gpu.minutes }}분 동안 실행합니다.{% else %}학교 공용 GPU(JPUShare, {{ gpu.tier }})에서 <code>reproduce.sh</code>를 최대 {{ gpu.minutes }}분 동안 실행합니다.{% endif %}
     {% if gpu.quick %}코드의 빠른 모드(QUICK=1, 줄인 단계와 시드)로 실행했습니다.{% endif %}
-    {% if gpu.n and gpu.n > 1 %}{{ gpu.n }}번째 실행입니다.{% endif %}{% if gpu.requested_by %} 요청: {{ gpu.requested_by }}{% endif %}{% if gpu.elapsed %}, {{ gpu.elapsed }}{% endif %}</p>
+    {% if gpu.n and gpu.n > 1 %}{{ gpu.n }}번째 실행입니다.{% endif %}{% if not shared and gpu.requested_by %} 요청: {{ gpu.requested_by }}{% endif %}{% if gpu.elapsed %}, {{ gpu.elapsed }}{% endif %}</p>
 
   {% if gpu.status == 'queued' %}
   <p class="phase"><span class="spin" aria-hidden="true"></span>앞선 GPU 실행이 끝나면 시작합니다. 공용 GPU라서 한 번에 하나씩 돌립니다.</p>
@@ -47,7 +48,7 @@
   {% if gpu.log_tail %}
   <div class="cardhead mt">
     <h3>실행 기록 (마지막 60줄)</h3>
-    <a class="small" href="/jobs/{{ job.id }}/gpu/log" target="_blank" rel="noopener">전체 기록 보기</a>
+    <a class="small" href="{{ base }}/gpu/log" target="_blank" rel="noopener">전체 기록 보기</a>
   </div>
   <pre class="log tall" data-end>{{ gpu.log_tail }}</pre>
   {% endif %}
@@ -57,18 +58,19 @@
   {% if images %}
   <div class="thumbs">
     {% for o in images[:6] %}
-    <a href="/jobs/{{ job.id }}/gpu/files/{{ o.path }}" target="_blank" rel="noopener"><img src="/jobs/{{ job.id }}/gpu/files/{{ o.path }}" alt="{{ o.path }}" loading="lazy"><span class="small">{{ o.path }}</span></a>
+    <a href="{{ base }}/gpu/files/{{ o.path }}" target="_blank" rel="noopener"><img src="{{ base }}/gpu/files/{{ o.path }}" alt="{{ o.path }}" loading="lazy"><span class="small">{{ o.path }}</span></a>
     {% endfor %}
   </div>
   {% endif %}
   <ul class="files">
     {% for o in gpu.outputs %}
-    <li><a href="/jobs/{{ job.id }}/gpu/files/{{ o.path }}" target="_blank" rel="noopener">{{ o.path }}</a></li>
+    <li><a href="{{ base }}/gpu/files/{{ o.path }}" target="_blank" rel="noopener">{{ o.path }}</a></li>
     {% endfor %}
   </ul>
   {% endif %}
   {% endif %}
 
+  {% if not shared %}
   <div class="actions mt">
     {% if gpu.can_cancel %}
     <form method="post" action="/jobs/{{ job.id }}/gpu" class="inline" data-confirm="GPU 실행을 취소할까요? 공용 GPU에서 돌고 있는 작업도 멈춥니다.">
@@ -81,6 +83,7 @@
     </form>
     {% endif %}
   </div>
+  {% endif %}
 </div>
 
 {% if gpu.exec %}

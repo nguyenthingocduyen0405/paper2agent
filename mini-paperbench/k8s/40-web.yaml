@@ -47,9 +47,12 @@ metadata:
   name: web
   namespace: paperbench
 spec:
-  replicas: 1   # 작업 진행 루프가 웹 안에 있으므로 1개만 둔다
+  replicas: 2   # 오케스트레이터를 k8s/41-orchestrator.yaml로 분리해 웹은 다중 복제본으로 수평 확장한다
   strategy:
-    type: Recreate   # 새 버전을 띄울 때도 옛 Pod를 먼저 내린다(작업 진행 루프가 두 개 겹치지 않게)
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels: {app: web}
   template:
@@ -66,6 +69,18 @@ spec:
           env:
             - name: IMAGE_TAG          # 웹이 만드는 Job도 같은 태그의 이미지를 쓴다
               value: "__TAG__"
+            - name: RUN_ORCHESTRATOR   # 작업 진행 루프는 별도 orchestrator Deployment에서 단독 실행
+              value: "0"
+            - name: SCRYPT_CONCURRENCY # 2 replicas x 2 = 전체 4개 scrypt 동시 허용(100명 동시 로그인 시 메모리 보호)
+              value: "2"
+            - name: PREFLIGHT_CONCURRENCY
+              value: "4"
+            - name: LIVE_CACHE_TTL_SEC
+              value: "2"
+            - name: DB_POOL_SIZE
+              value: "5"
+            - name: DB_MAX_OVERFLOW
+              value: "5"
             - name: MAX_PREPARE_JOBS   # 동시에 돌리는 논문 준비 Job 수
               value: "3"
             - name: MAX_AGENT_JOBS     # 동시에 돌리는 에이전트(코드 작성·수정) Job 수
@@ -89,18 +104,22 @@ spec:
               value: "__PUBLIC_URL__"
             - name: GPU_RUN            # 1: JPUShare 키가 있어 GPU 실행을 보인다
               value: "__GPU_RUN__"
+            - name: MAX_GPU_RUNS
+              value: "2"
+            - name: MAX_CPU_RUNS       # 격리 CPU 실행 동시 한도(호스트 메모리·CPU 보호)
+              value: "1"
           envFrom:
             - configMapRef: {name: llm-config}   # REDIS_URL, LLM_MODEL
             # DATABASE_URL, ADMIN_USERNAME, ADMIN_PASSWORD, SERVICE_TOKEN (bootstrap.sh가 .env에서 만든다)
             - secretRef: {name: web-secrets, optional: true}
           readinessProbe:
             httpGet: {path: /healthz, port: 8000}
-            periodSeconds: 10
+            periodSeconds: 5
           volumeMounts:
             - {name: data, mountPath: /app/data}
             - {name: results, mountPath: /app/results}
           resources:
-            requests: {cpu: 100m, memory: 192Mi}
+            requests: {cpu: 200m, memory: 256Mi}
             limits: {memory: 768Mi}
       volumes:
         - name: data

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -21,6 +22,7 @@ from web import db
 
 COOKIE = "pa_session"
 SESSION_SEC = 7 * 24 * 3600
+SESSION_CACHE_TTL_SEC = max(0, int(os.environ.get("SESSION_CACHE_TTL_SEC", "15")))
 USERNAME_RE = re.compile(r"[A-Za-z0-9._-]{3,32}")
 MIN_PASSWORD = 8
 ROLES = ("user", "admin")
@@ -36,6 +38,33 @@ _MAX_TRACKED_KEYS = 4096
 _failures: dict[str, list[float]] = {}
 _ip_failures: dict[str, list[float]] = {}
 _fail_lock = threading.Lock()
+_redis_client = None
+_redis_init_lock = threading.Lock()
+
+
+def _rate_redis():
+    """다중 웹 Pod에서 로그인 실패 횟수를 공유하기 위한 선택적 Redis 클라이언트(미설정·장애 시 메모리 폴백)."""
+    global _redis_client
+    url = os.environ.get("REDIS_URL", "").strip()
+    if not url:
+        return None
+    if _redis_client is not None:
+        return _redis_client
+    with _redis_init_lock:
+        if _redis_client is None:
+            try:
+                import redis as _redis_mod
+                _redis_client = _redis_mod.Redis.from_url(
+                    url, decode_responses=True, socket_connect_timeout=1.0, socket_timeout=1.0
+                )
+            except Exception:
+                return None
+    return _redis_client
+
+
+def _rate_key(kind: str, val: str) -> str:
+    digest = hashlib.sha256(val.encode("utf-8", errors="ignore")).hexdigest()[:24]
+    return f"pb:auth:fail:{kind}:{digest}"
 
 
 def _scrypt(password: bytes, salt: bytes, n: int, r: int, p: int, dklen: int) -> bytes:
@@ -107,6 +136,16 @@ def list_users() -> list[dict]:
     return [_public(r) for r in rows]
 
 
+def _bump_user_session_ver(user_id: int) -> None:
+    r = _rate_redis()
+    if r is None:
+        return
+    try:
+        r.incr(f"pb:auth:uver:{user_id}")
+    except Exception:
+        pass
+
+
 def update_user(user_id: int, **values) -> None:
     if "password" in values:
         values["password_hash"] = hash_password(values.pop("password"))
@@ -114,12 +153,21 @@ def update_user(user_id: int, **values) -> None:
         conn.execute(update(db.users).where(db.users.c.id == user_id).values(**values))
         if values.get("disabled") or "password_hash" in values:
             conn.execute(delete(db.sessions).where(db.sessions.c.user_id == user_id))  # 다른 기기의 로그인도 끊는다
+    if values.get("disabled") or "password_hash" in values:
+        try:
+            from web import shares
+            shares.revoke_for_user(user_id)
+        except Exception:
+            pass
+    _bump_user_session_ver(user_id)
 
 
 def end_user_sessions(user_id: int) -> int:
     """이 사용자의 모든 로그인을 끊는다."""
     with db.engine().begin() as conn:
-        return conn.execute(delete(db.sessions).where(db.sessions.c.user_id == user_id)).rowcount or 0
+        n = conn.execute(delete(db.sessions).where(db.sessions.c.user_id == user_id)).rowcount or 0
+    _bump_user_session_ver(user_id)
+    return n
 
 
 def active_admins() -> int:
@@ -144,6 +192,20 @@ def _prune_bucket(bucket: dict[str, list[float]], key: str, now: float) -> list[
 
 
 def _locked(username: str, client_ip: str = "") -> bool:
+    r = _rate_redis()
+    if r is not None:
+        try:
+            keys = [_rate_key("u", username)]
+            if client_ip:
+                keys.append(_rate_key("ip", client_ip))
+            vals = r.mget(keys)
+            if int(vals[0] or 0) >= LOCK_AFTER:
+                return True
+            if client_ip and len(vals) > 1 and int(vals[1] or 0) >= IP_LOCK_AFTER:
+                return True
+            return False
+        except Exception:
+            pass
     now = time.time()
     with _fail_lock:
         if len(_prune_bucket(_failures, username, now)) >= LOCK_AFTER:
@@ -154,6 +216,21 @@ def _locked(username: str, client_ip: str = "") -> bool:
 
 
 def _note_failure(username: str, client_ip: str = "") -> None:
+    r = _rate_redis()
+    if r is not None:
+        try:
+            pipe = r.pipeline()
+            uk = _rate_key("u", username)
+            pipe.incr(uk)
+            pipe.expire(uk, LOCK_SEC)
+            if client_ip:
+                ik = _rate_key("ip", client_ip)
+                pipe.incr(ik)
+                pipe.expire(ik, LOCK_SEC)
+            pipe.execute()
+            return
+        except Exception:
+            pass
     now = time.time()
     with _fail_lock:
         _prune_bucket(_failures, username, now)
@@ -161,6 +238,17 @@ def _note_failure(username: str, client_ip: str = "") -> None:
         if client_ip:
             _prune_bucket(_ip_failures, client_ip, now)
             _ip_failures.setdefault(client_ip, []).append(now)
+
+
+def _clear_failures(username: str) -> None:
+    r = _rate_redis()
+    if r is not None:
+        try:
+            r.delete(_rate_key("u", username))
+        except Exception:
+            pass
+    with _fail_lock:
+        _failures.pop(username, None)
 
 
 def authenticate(username: str, password: str, client_ip: str = "") -> tuple[dict | None, str]:
@@ -180,8 +268,7 @@ def authenticate(username: str, password: str, client_ip: str = "") -> tuple[dic
         return None, "아이디 또는 비밀번호가 맞지 않습니다."
     if row.disabled:
         return None, "사용이 중지된 계정입니다. 관리자에게 문의해 주세요."
-    with _fail_lock:
-        _failures.pop(username, None)
+    _clear_failures(username)
     return _public(row), ""
 
 
@@ -201,20 +288,58 @@ def new_session(user_id: int) -> str:
 
 def end_session(token: str | None) -> None:
     if token:
+        th = _token_hash(token)
         with db.engine().begin() as conn:
-            conn.execute(delete(db.sessions).where(db.sessions.c.token_hash == _token_hash(token)))
+            conn.execute(delete(db.sessions).where(db.sessions.c.token_hash == th))
+        r = _rate_redis()
+        if r is not None:
+            try:
+                r.delete(f"pb:auth:sess:{th[:32]}")
+            except Exception:
+                pass
 
 
 def user_for_session(token: str | None) -> dict | None:
     if not token:
         return None
+    th = _token_hash(token)
+    r = _rate_redis() if SESSION_CACHE_TTL_SEC > 0 else None
+    skey = f"pb:auth:sess:{th[:32]}"
+    if r is not None:
+        try:
+            raw = r.get(skey)
+            if raw:
+                cached = json.loads(raw)
+                u = cached.get("user")
+                if isinstance(u, dict) and not u.get("disabled"):
+                    cur_ver = r.get(f"pb:auth:uver:{u['id']}") or "0"
+                    if str(cached.get("uver", "0")) == str(cur_ver):
+                        return u
+        except Exception:
+            pass
     q = (select(db.users).join(db.sessions, db.sessions.c.user_id == db.users.c.id)
-         .where(db.sessions.c.token_hash == _token_hash(token), db.sessions.c.expires_at > time.time()))
+         .where(db.sessions.c.token_hash == th, db.sessions.c.expires_at > time.time()))
+    # Read pre-query version before DB lookup to avoid caching a pre-revocation user under a newer uver
     with db.engine().connect() as conn:
         row = conn.execute(q).first()
     if row is None or row.disabled:
         return None
-    return _public(row)
+    pub = _public(row)
+    if r is not None:
+        try:
+            ver_before = r.get(f"pb:auth:uver:{pub['id']}") or "0"
+            # Confirm session still exists after reading uver so a concurrent revoke is never cached
+            with db.engine().connect() as conn2:
+                still_ok = conn2.execute(
+                    select(db.users.c.disabled)
+                    .join(db.sessions, db.sessions.c.user_id == db.users.c.id)
+                    .where(db.sessions.c.token_hash == th, db.sessions.c.expires_at > time.time())
+                ).first()
+            if still_ok is not None and not still_ok.disabled:
+                r.setex(skey, SESSION_CACHE_TTL_SEC, json.dumps({"user": pub, "uver": str(ver_before)}))
+        except Exception:
+            pass
+    return pub
 
 
 def user_for_bearer(header: str | None) -> dict | None:

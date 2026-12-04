@@ -146,11 +146,11 @@ else
   [ -n "$PUBLIC_URL" ] && MANIFESTS="$MANIFESTS k8s/56-web-public.yaml"
   $KUBECTL -n paperbench delete deployment/caddy service/caddy configmap/caddy --ignore-not-found
 fi
-for f in $MANIFESTS k8s/30-judge-worker.yaml k8s/40-web.yaml k8s/45-network.yaml; do
+for f in $MANIFESTS k8s/30-judge-worker.yaml k8s/40-web.yaml k8s/41-orchestrator.yaml k8s/45-network.yaml k8s/46-cpu-run-network.yaml; do
   sed -e "s/__TAG__/$TAG/g" -e "s/__S3_BUCKET__/${S3_BUCKET:-}/g" -e "s|__PUBLIC_URL__|${PUBLIC_URL:-}|g" -e "s|__PUBLIC_HOST__|${PUBLIC_HOST}|g" \
       -e "s/__GPU_RUN__/$GPU_RUN/g" "$f" | $KUBECTL apply -f -
 done
-$KUBECTL -n paperbench rollout restart deployment/web   # Secret web-secrets가 바뀌었을 수 있다
+$KUBECTL -n paperbench rollout restart deployment/web deployment/orchestrator   # Secret web-secrets가 바뀌었을 수 있다
 if [ "$USE_BRIDGE" = 1 ]; then
   # Secret이 바뀌어도 Pod는 그대로라서, 다시 띄워 새 토큰을 읽게 한다
   $KUBECTL -n paperbench rollout restart deployment/claude-bridge
@@ -159,6 +159,7 @@ fi
 $KUBECTL -n paperbench rollout status deployment/redis --timeout=120s
 $KUBECTL -n paperbench rollout status deployment/judge-worker --timeout=120s
 $KUBECTL -n paperbench rollout status deployment/web --timeout=120s
+$KUBECTL -n paperbench rollout status deployment/orchestrator --timeout=120s
 if [ -n "$PUBLIC_HOST" ]; then
   # Caddyfile(ConfigMap)이 바뀌어도 Pod는 예전 설정으로 돈다. 다시 띄워 읽게 한다(인증서는 hostPath에 남아 있다)
   $KUBECTL -n paperbench rollout restart deployment/caddy

@@ -310,6 +310,8 @@ def stop_rds(by: str) -> str:
 
 def delete_user_rows(user_id: int) -> None:
     """사용자를 지운다. 그 사용자의 작업과 GPU 실행 기록은 남기고 주인만 비운다."""
+    from web import auth, shares
+    shares.revoke_for_user(user_id)
     with db.engine().begin() as conn:
         for jid, doc in conn.execute(select(db.jobs.c.id, db.jobs.c.doc).where(db.jobs.c.user_id == user_id)).all():
             d = json.loads(doc)
@@ -318,3 +320,4 @@ def delete_user_rows(user_id: int) -> None:
         conn.execute(db.gpu_runs.update().where(db.gpu_runs.c.user_id == user_id).values(user_id=None))
         conn.execute(delete(db.sessions).where(db.sessions.c.user_id == user_id))
         conn.execute(delete(db.users).where(db.users.c.id == user_id))
+    auth._bump_user_session_ver(user_id)

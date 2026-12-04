@@ -28,6 +28,8 @@ PAUSE_AT = float(os.environ.get("CLAUDE_PAUSE_AT", "0.95"))
 UNKNOWN_RESET_SEC = 600  # 다시 채워지는 시각을 모를 때 기다렸다가 다시 보는 시간
 GATE_WINDOWS = ("five_hour", "seven_day")  # 일을 막는 데 쓰는 창
 CACHE_SEC = 20
+REDIS_USAGE_KEY = "paperbench:claude_usage_last"
+REDIS_USAGE_TTL_SEC = 8 * 24 * 3600
 WINDOW_LABEL = {"five_hour": "5시간", "seven_day": "7일", "seven_day_opus": "7일(Opus)",
                 "seven_day_sonnet": "7일(Sonnet)", "overage": "추가 사용"}
 
@@ -123,6 +125,31 @@ def _describe(items: list[tuple[str, dict]]) -> str:
     return ", ".join(f"{w['label']} {round(100 * (w['utilization'] or 0))}%" for _, w in items)
 
 
+def _has_usage_data(u: dict | None) -> bool:
+    return isinstance(u, dict) and (bool(u.get("windows")) or u.get("status") is not None)
+
+
+def _sync_usage_with_redis(r, live: dict | None) -> dict | None:
+    """claude-bridge가 재시작돼 메모리 캐시가 비었더라도 Redis에 저장된 직전 사용량을 이어받는다."""
+    if r is None:
+        return live
+    if _has_usage_data(live):
+        try:
+            r.set(REDIS_USAGE_KEY, json.dumps(live), ex=REDIS_USAGE_TTL_SEC)
+        except Exception:
+            log.debug("could not persist usage snapshot to Redis", exc_info=True)
+        return live
+    try:
+        raw = r.get(REDIS_USAGE_KEY)
+        if raw:
+            cached = json.loads(raw)
+            if _has_usage_data(cached):
+                return cached
+    except Exception:
+        log.debug("could not read cached usage snapshot from Redis", exc_info=True)
+    return live
+
+
 def snapshot(r) -> dict:
     """화면용: 지금 판단(바꾸는 것 없음). 워커가 쉬는 중이면 그 이유도 붙인다."""
     paused = None
@@ -133,7 +160,7 @@ def snapshot(r) -> dict:
             why = r.get(LLM_PAUSE_REASON_KEY) if paused else None
         except Exception:
             log.debug("could not read the LLM pause key", exc_info=True)
-    g = decide(fetch(), paused)
+    g = decide(_sync_usage_with_redis(r, fetch()), paused)
     g["paused_until"], g["pause_reason"] = paused, why
     return g
 
@@ -146,7 +173,7 @@ def gate(r) -> dict:
             paused = llm_paused_until(r)
         except Exception:
             log.debug("could not read the LLM pause key", exc_info=True)
-    g = decide(fetch(), paused)
+    g = decide(_sync_usage_with_redis(r, fetch()), paused)
     if r is not None and g["pause_until"] and (paused is None or g["pause_until"] > paused):
         try:
             pause_llm(r, g["pause_until"], g["reason"])

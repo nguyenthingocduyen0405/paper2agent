@@ -1,0 +1,44 @@
+# Job 템플릿: 격리된 오프라인 CPU 실행(agent/cpu_run.py).
+# C++/Rust/Java/LLVM 또는 형식 검증(Lean 4/Coq/Z3) 논문을 공용 GPU 슬롯을 쓰지 않고 격리 CPU 컨테이너에서 실행한다.
+# 비밀(llm-keys, jpushare)은 전혀 마운트하지 않으며, 46-cpu-run-network.yaml로 모든 외부/내부 네트워크 통신을 차단한다.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: __NAME__
+  namespace: paperbench
+  labels:
+    app: cpu-run
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: cpu-run
+        paperagent/offline: "true"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: cpu-run
+          image: __IMAGE__:__TAG__
+          imagePullPolicy: Never
+          args: __ARGS__
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 500m, memory: 512Mi}
+            limits: {cpu: "2", memory: 3Gi}
+          volumeMounts:
+            # 해당 작업 폴더(agent_runs/__RUN_ID__)만 subPath로 마운트해 다른 사용자의 논문·결과 접근을 차단한다
+            - {name: data, mountPath: /app/data/agent_runs/__RUN_ID__, subPath: agent_runs/__RUN_ID__}
+      volumes:
+        - name: data
+          hostPath: {path: /data, type: DirectoryOrCreate}

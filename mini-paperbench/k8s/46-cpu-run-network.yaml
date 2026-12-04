@@ -1,0 +1,13 @@
+# 격리 CPU 실행 Pod(paperagent/offline=true)는 클러스터 내부·인터넷·메타데이터 포함 모든 송신(Egress)을 차단한다.
+# LLM이 작성한 C++/Rust/Java/Lean 코드를 오프라인 샌드박스에서 안전하게 빌드·검증하기 위한 규칙.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cpu-run-offline
+  namespace: paperbench
+spec:
+  podSelector:
+    matchLabels:
+      paperagent/offline: "true"
+  policyTypes: [Egress]
+  egress: []

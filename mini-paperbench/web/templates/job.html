@@ -1,16 +1,77 @@
 {% extends "base.html" %}
 {% block title %}{{ job.title }} - PaperAgent{% endblock %}
 {% block content %}
+{% if shared %}
+<div class="alert info">
+  <strong>읽기 전용 공유 화면</strong> · 이 서버에 로그인한 사용자만 볼 수 있는 공유 링크입니다. 결과 열람과 코드·보고서 내려받기만 가능하며 수정·실행·원본 PDF 내려받기는 제한됩니다.
+  {% if share_info and share_info.days_left is not none %}<span class="muted small"> (만료까지 약 {{ share_info.days_left }}일)</span>{% endif %}
+</div>
+{% else %}
 <a class="back small" href="/">작업 목록으로</a>
+{% endif %}
 <h1 class="paper-title">{{ job.title }}</h1>
 <div class="meta small muted">
   <span>작업 {{ job.id }}</span>
   <span>{{ job.source_label }}</span>
   <span>{{ fmt_time(job.created_at) }} 시작</span>
+  {% if shared %}
+    <span class="badge ok">공유됨 · 읽기 전용</span>
+  {% elif share_info %}
+    <span class="badge ok">서버 내 공유 중{% if share_info.days_left is not none %} (D-{{ share_info.days_left }}){% endif %}</span>
+  {% elif can_manage_share %}
+    <span class="badge">비공개</span>
+  {% endif %}
   {% if job.mock %}<span class="badge wait">모의 채점</span>{% endif %}
-  {% if compare_n > 1 %}<a href="/papers/{{ job.paper_id }}">같은 논문의 결과 {{ compare_n }}건 비교</a>{% endif %}
+  {% if not shared and compare_n > 1 %}<a href="/papers/{{ job.paper_id }}">같은 논문의 결과 {{ compare_n }}건 비교</a>{% endif %}
 </div>
-<div id="live" data-url="/jobs/{{ job.id }}/live">
+
+{% if can_manage_share and not shared %}
+<div class="card" id="share-card" style="margin:12px 0 16px;padding:12px 16px">
+  <div class="cardhead" style="margin-bottom:6px">
+    <h2 style="font-size:15px;margin:0">결과 공유 (읽기 전용)</h2>
+    {% if share_info %}
+    <span class="badge ok">공유 중 · 조회 {{ share_info.view_count }}회{% if share_info.days_left is not none %} · 약 {{ share_info.days_left }}일 남음{% else %} · 만료 없음{% endif %}</span>
+    {% else %}
+    <span class="badge">비공개</span>
+    {% endif %}
+  </div>
+  {% if share_info %}
+  {% set full_url = share_origin ~ share_info.path %}
+  <div class="actions" style="flex-wrap:wrap;gap:8px;align-items:center">
+    <input type="text" readonly value="{{ full_url }}" class="mono" style="flex:1;min-width:240px;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--bg)" onclick="this.select()">
+    <button type="button" class="btn btn-primary btn-sm" data-copy="{{ full_url }}">링크 복사</button>
+    <a class="btn btn-sm" href="{{ share_info.path }}" target="_blank" rel="noopener">미리 보기</a>
+    <form method="post" action="/jobs/{{ job.id }}/share" class="inline" style="display:inline-flex;gap:6px;align-items:center">
+      <input type="hidden" name="action" value="rotate">
+      <select name="expiry" aria-label="만료 기간" style="padding:4px 8px;border:1px solid var(--line);border-radius:6px">
+        <option value="7d">7일</option>
+        <option value="30d" selected>30일</option>
+        <option value="never">만료 없음</option>
+      </select>
+      <button class="btn btn-sm" type="submit" data-confirm="새 링크를 발급하면 기존 공유 링크는 즉시 무효가 됩니다. 계속할까요?">재발급</button>
+    </form>
+    <form method="post" action="/jobs/{{ job.id }}/share" class="inline" data-confirm="공유를 중지할까요? 기존 링크로 더 이상 열람할 수 없게 됩니다(이미 내려받은 사본은 영향을 받지 않습니다).">
+      <input type="hidden" name="action" value="revoke">
+      <button class="btn btn-sm btn-danger" type="submit">공유 중지</button>
+    </form>
+  </div>
+  <p class="small muted" style="margin:6px 0 0">이 서버에 로그인한 사용자만 읽기 전용으로 볼 수 있습니다(원본 PDF 제외).</p>
+  {% else %}
+  <form method="post" action="/jobs/{{ job.id }}/share" class="actions" style="flex-wrap:wrap;gap:8px;align-items:center">
+    <input type="hidden" name="action" value="create">
+    <span class="small muted" style="flex:1;min-width:220px">이 서버에 로그인한 사용자만 결과·코드를 읽기 전용으로 볼 수 있는 링크를 만듭니다(원본 PDF 제외).</span>
+    <select id="share-expiry" name="expiry" aria-label="만료 기간" style="padding:5px 8px;border:1px solid var(--line);border-radius:6px">
+      <option value="7d">7일</option>
+      <option value="30d" selected>30일 (권장)</option>
+      <option value="never">만료 없음</option>
+    </select>
+    <button class="btn btn-primary btn-sm" type="submit">공유 링크 만들기</button>
+  </form>
+  {% endif %}
+</div>
+{% endif %}
+
+<div id="live" data-url="{{ (share_base ~ '/live') if shared else ('/jobs/' ~ job.id ~ '/live') }}">
   {% include "_live.html" %}
 </div>
 

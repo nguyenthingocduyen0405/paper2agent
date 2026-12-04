@@ -521,9 +521,11 @@ def gpu_view(job: dict) -> dict | None:
     g = job.get("gpu")
     if not g:
         return None
+    prof = gpu.profile_of(job)
     label, cls = GPU_STATUS.get(g["status"], (g["status"], "wait"))
     view = {"status": g["status"], "label": label, "cls": cls, "n": g.get("n"), "error": g.get("error"),
             "minutes": g.get("minutes"), "tier": g.get("tier"), "active": gpu.is_active(job),
+            "profile": prof.id, "profile_kind": prof.kind, "profile_label": prof.label, "profile_short": prof.short_label,
             "can_cancel": g["status"] in ("queued", "running") and not g.get("cancel_requested"),
             "can_rerun": not gpu.runnable(job), "requested_by": g.get("requested_by"), "quota_wait": g.get("quota_wait"),
             "elapsed": fmt_duration((g.get("finished_at") or time.time()) - g["requested_at"]) if g.get("requested_at") else ""}

@@ -36,9 +36,63 @@ Write real, working implementations, not placeholders or TODOs. Follow the paper
 MAX_FILES = 12  # P2가 제안할 수 있는 src 파일 수 상한
 MAX_FIX_ROUNDS = 2  # P4 반복 횟수
 
+PROFILE_RULES = {
+    "pytorch-gpu": {
+        "system_note": "",
+        "plan_hint": "List the Python source files to write, at most {max_files}, all under src/.",
+        "exts": (".py",),
+        "root_files": (),
+        "quick_hint": (
+            "Keep the paper's exact defaults for full runs, and for any training/evaluation entrypoint also support "
+            "a fast reduced-budget option (e.g., --quick or env QUICK=1) with tiny step/epoch counts and 1 seed, "
+            "using vectorized PyTorch ops where equivalent so that the full suite in QUICK=1 finishes in 3 to 8 minutes on one GPU."
+        ),
+    },
+    "cpp-rust-java": {
+        "system_note": (
+            "\n\nTarget execution environment (isolated offline CPU container — NO GPU, NO Internet):\n"
+            "- Preinstalled toolchains: gcc/g++, clang, llvm, cmake, ninja, make, rustc/cargo (offline), default-jdk (javac/java), "
+            "python3 (with numpy, scipy, matplotlib, pandas, pytest).\n"
+            "- Write self-contained C/C++/Rust/Java/LLVM source and build files (e.g. CMakeLists.txt, Makefile, Cargo.toml, src/*) "
+            "that compile and run completely offline without downloading external crates/jars/packages."
+        ),
+        "plan_hint": (
+            "List the source and build files to write (at most {max_files}): build files at root if needed "
+            "(CMakeLists.txt, Makefile, Cargo.toml) and implementation/test files under src/ "
+            "(.c, .cc, .cpp, .cxx, .h, .hpp, .rs, .java, .py)."
+        ),
+        "exts": (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".rs", ".java", ".py", ".sh"),
+        "root_files": ("CMakeLists.txt", "Makefile", "Cargo.toml", "build.gradle", "pom.xml"),
+        "quick_hint": (
+            "Ensure everything compiles cleanly offline with the preinstalled toolchain (cmake/make/g++/clang/cargo/javac) "
+            "and supports QUICK=1 for a fast verification run (under 5 minutes on CPU)."
+        ),
+    },
+    "formal-proof": {
+        "system_note": (
+            "\n\nTarget execution environment (isolated offline CPU container — NO GPU, NO Internet):\n"
+            "- Preinstalled verification tools: Lean 4 (lean/lake), Coq (coqc), Z3 (z3 CLI + Python z3-solver), "
+            "python3 (with numpy, scipy, matplotlib, pandas, pytest).\n"
+            "- Write self-contained formalization/verification files (e.g. lakefile.lean, _CoqProject, Makefile, src/*.lean, src/*.v, src/*.smt2, src/*.py) "
+            "that verify completely offline without fetching external packages from the network."
+        ),
+        "plan_hint": (
+            "List the formal proof / solver and build files to write (at most {max_files}): project files at root if needed "
+            "(lakefile.lean, lakefile.toml, _CoqProject, Makefile) and source/proof files under src/ "
+            "(.lean, .v, .smt2, .py)."
+        ),
+        "exts": (".lean", ".v", ".smt2", ".py", ".sh"),
+        "root_files": ("lakefile.lean", "lakefile.toml", "lean-toolchain", "_CoqProject", "Makefile"),
+        "quick_hint": (
+            "Ensure every theorem, lemma, or SMT check verifies cleanly offline with lean/lake, coqc, or z3 "
+            "without downloading external libraries (avoid sorry/Admitted unless explicitly documented), and finishes within 5 minutes."
+        ),
+    },
+}
+
 
 class PlannedFile(BaseModel):
-    path: str = Field(description="Path relative to the submission root, under src/, ending in .py")
+    path: str = Field(description="Path relative to the submission root (e.g. under src/, or a root build file when using a non-Python profile)")
     purpose: str = Field(description="What this file implements, with the concrete paper details it must follow")
 
 
@@ -58,17 +112,19 @@ def extract_block(text: str) -> str:
 
 
 class Agent:
-    def __init__(self, run_dir: Path, paper_md: str, addendum: str | None):
+    def __init__(self, run_dir: Path, paper_md: str, addendum: str | None, profile: str = "pytorch-gpu"):
         self.run_dir = run_dir
         self.sub = run_dir / "submission"
         self.sub.mkdir(parents=True, exist_ok=True)
         self.paper_md = clean_text(paper_md)[0]  # 안 보이는 문자를 지운다(safety/untrusted.py)
         self.addendum = clean_text(addendum)[0] if addendum else addendum
+        self.profile = profile if profile in PROFILE_RULES else "pytorch-gpu"
+        self.rules = PROFILE_RULES[self.profile]
         self.llm = LLM(run_dir)
 
     # 모든 호출의 앞부분: system 하나에 지시 + 논문 + addendum (호출마다 같아서 캐시에서 읽는다)
     def _prefix(self) -> list[dict]:
-        text = f"{SYSTEM}\n\nThe paper is below:\n<paper>\n{self.paper_md}\n</paper>"
+        text = f"{SYSTEM}{self.rules['system_note']}\n\nThe paper is below:\n<paper>\n{self.paper_md}\n</paper>"
         if self.addendum:
             text += f"\n\nThe addendum below clarifies the paper and the scope of the reproduction. Follow it:\n<addendum>\n{self.addendum}\n</addendum>"
         return [{"role": "system", "content": text}]
@@ -110,22 +166,25 @@ Be concrete and complete. Output only the markdown."""}])
         out = self.run_dir / "plan.json"
         if out.exists():
             return self.log("P2 skip (plan.json exists)")
-        text = self.llm.chat("P2", self._prefix() + self._context() + [{"role": "user", "content": f"""Design the codebase. List the Python source files to write, at most {MAX_FILES}, all under src/.
-Each file's purpose must name the concrete details it implements (datasets, models, parameters, methods).
+        plan_hint = self.rules["plan_hint"].format(max_files=MAX_FILES)
+        text = self.llm.chat("P2", self._prefix() + self._context() + [{"role": "user", "content": f"""Design the codebase. {plan_hint}
+Each file's purpose must name the concrete details it implements (datasets, models, parameters, methods, proofs, or build targets).
 Do not include README.md, reproduce.sh or requirements.txt; they are written later.
 Order the files so that a file comes after the files it imports."""}],
             response_format={"type": "json_schema", "json_schema": {"name": "plan", "schema": Plan.model_json_schema()}})
         (self.run_dir / "plan_raw.json").write_text(text)
         plan = Plan.model_validate_json(text)
+        root_allowed = set(self.rules["root_files"])
+        exts = self.rules["exts"]
         files = []
         for f in plan.files:
             f.path = f.path.strip().lstrip("./")
-            if not f.path.startswith("src/"):
+            if f.path not in root_allowed and not f.path.startswith("src/"):
                 f.path = "src/" + f.path
             parts = PurePosixPath(f.path).parts
             if ".." in parts or "\\" in f.path:  # 제출물 폴더 밖으로 나가는 경로는 버린다
                 continue
-            if f.path.endswith(".py"):
+            if f.path in root_allowed or f.path.endswith(exts):
                 files.append(f)
         files = files[:MAX_FILES]
         if not files:
@@ -147,11 +206,7 @@ Respond with exactly ONE fenced code block containing the whole file, and nothin
 
     def p3_write(self) -> None:
         plan = json.loads((self.run_dir / "plan.json").read_text())
-        quick_hint = (
-            "Keep the paper's exact defaults for full runs, and for any training/evaluation entrypoint also support "
-            "a fast reduced-budget option (e.g., --quick or env QUICK=1) with tiny step/epoch counts and 1 seed, "
-            "using vectorized PyTorch ops where equivalent so that the full suite in QUICK=1 finishes in 3 to 8 minutes on one GPU."
-        )
+        quick_hint = self.rules["quick_hint"]
         for f in plan["files"]:
             if (self.sub / f["path"]).exists():
                 continue
@@ -217,14 +272,34 @@ Respond with exactly ONE fenced code block containing the whole file, and nothin
 
     # ---------- P5 ----------
     def p5_finish(self) -> None:
-        tasks = [
-            ("requirements.txt", "List the pip packages (with versions where important) needed by the code in src/."),
-            ("reproduce.sh", "Write a bash script that installs requirements and runs the full reproduction end to end, producing all results (tables) in the paper. It must use the code in src/. Assume API keys are provided as environment variables. "
-                             "Also support a reduced-budget mode when the environment variable QUICK=1 is set: run every experiment and produce all expected output files, "
-                             "but use tiny budgets (1 seed, very few steps/epochs, minimal sweep grids) so that the ENTIRE script finishes strictly in 3 to 8 minutes total on a single GPU (never close to 30 minutes). "
-                             "Write result tables and figures under results/ so they can be collected after the run."),
-            ("README.md", "Write a README: what the paper is, how the code is organized (each file in src/), how to run reproduce.sh, and which paper results each part reproduces."),
-        ]
+        manifest_rule = (
+            "Start the script with `set -euo pipefail` and do NOT silently swallow failures with `|| true` on core experiments. "
+            "Write all result tables, figures, and verification logs under results/, and write results/manifest.json "
+            "as `{\"experiments\": [{\"name\": ..., \"status\": \"ok\"|\"failed\", \"artifacts\": [...]}]}`."
+        )
+        if self.profile == "cpp-rust-java":
+            repro_instr = (
+                "Write a bash script that builds and runs the full C++/Rust/Java/LLVM reproduction completely offline "
+                "(using preinstalled cmake/make/g++/clang/cargo/javac — do NOT invoke pip or network downloads). "
+                "Support QUICK=1 for a fast verification run (under 5 minutes on CPU). " + manifest_rule
+            )
+            tasks = [("reproduce.sh", repro_instr), ("README.md", "Write a README: what the paper is, how the codebase is organized, how to build and run reproduce.sh offline, and which results each target reproduces.")]
+        elif self.profile == "formal-proof":
+            repro_instr = (
+                "Write a bash script that checks all formal proofs / SMT verification tasks completely offline "
+                "(using preinstalled lean/lake, coqc, or z3 — do NOT invoke pip or network downloads). "
+                "Support QUICK=1 if applicable and finish within 5 minutes on CPU. " + manifest_rule
+            )
+            tasks = [("reproduce.sh", repro_instr), ("README.md", "Write a README: what the paper is, which theorems/properties are formalized, how to run reproduce.sh offline, and what verification output is produced.")]
+        else:
+            tasks = [
+                ("requirements.txt", "List the pip packages (with versions where important) needed by the code in src/."),
+                ("reproduce.sh", "Write a bash script that installs requirements and runs the full reproduction end to end, producing all results (tables) in the paper. It must use the code in src/. Assume API keys are provided as environment variables. "
+                                 "Also support a reduced-budget mode when the environment variable QUICK=1 is set: run every experiment and produce all expected output files, "
+                                 "but use tiny budgets (1 seed, very few steps/epochs, minimal sweep grids) so that the ENTIRE script finishes strictly in 3 to 8 minutes total on a single GPU (never close to 30 minutes). "
+                                 + manifest_rule),
+                ("README.md", "Write a README: what the paper is, how the code is organized (each file in src/), how to run reproduce.sh, and which paper results each part reproduces."),
+            ]
         for path, instruction in tasks:
             if (self.sub / path).exists():
                 continue
@@ -237,6 +312,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-id", required=True)
     ap.add_argument("--paper-dir", default="data/papers/semantic-self-consistency")
+    ap.add_argument("--profile", default="pytorch-gpu")
     args = ap.parse_args()
 
     run_dir = Path("data/agent_runs") / args.run_id
@@ -244,7 +320,7 @@ def main() -> None:
     # PaperBench와 같이 addendum.md는 에이전트에게 준다. judge.addendum.md는 judge 전용이라 주지 않는다.
     paper_dir = Path(args.paper_dir)
     addendum = (paper_dir / "addendum.md").read_text() if (paper_dir / "addendum.md").exists() else None
-    agent = Agent(run_dir, (paper_dir / "paper.md").read_text(), addendum)
+    agent = Agent(run_dir, (paper_dir / "paper.md").read_text(), addendum, profile=args.profile)
 
     t = time.time()
     agent.p1_analyze()

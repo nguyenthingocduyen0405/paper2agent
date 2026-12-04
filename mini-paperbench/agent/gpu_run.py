@@ -46,6 +46,11 @@ PREINSTALLED = {
     "sympy", "mpmath", "networkx", "jinja2", "markupsafe", "fsspec", "setuptools", "triton", "idna", "urllib3",
     "certifi", "charset-normalizer", "pip", "wheel",
 }
+# CUDA/핵심 런타임 패키지: 이것만 wheel 다운로드를 건너뛰어 JPUShare의 CUDA torch/numpy를 보호한다.
+# fsspec 같은 일반 순수 Python 전이 의존성은 datasets 등의 버전 제약과 충돌할 수 있으므로 해석된 wheel을 함께 챙긴다.
+CUDA_PROTECTED = {
+    "torch", "torchvision", "torchaudio", "numpy", "triton", "pip", "wheel", "setuptools",
+}
 CONSTRAINTS = "torch==2.14.1\ntorchvision==0.29.1\nnumpy==2.5.3\n"
 MAX_WHEELS_BYTES = 420 * 1024 * 1024        # 코드 ZIP 한도는 500 MiB
 MAX_ZIP_BYTES = 470 * 1024 * 1024           # wheel + dataset + code 합계 상한(500 MiB 미만 유지)
@@ -65,6 +70,11 @@ def norm(name: str) -> str:
 def is_preinstalled(name: str) -> bool:
     n = norm(name)
     return n in PREINSTALLED or n.startswith("nvidia-") or n.startswith("cuda-")
+
+
+def is_cuda_protected(name: str) -> bool:
+    n = norm(name)
+    return n in CUDA_PROTECTED or n.startswith("nvidia-") or n.startswith("cuda-")
 
 
 # ---------------------------------------------------------------- JPUShare API
@@ -183,7 +193,8 @@ def fetch_wheels(lines: list[str], cache_root: Path, log) -> tuple[Path | None, 
     """wheel 폴더, 받은 패키지 이름, 받지 못한 줄. 같은 requirements면 캐시를 다시 쓴다."""
     if not lines:
         return None, [], []
-    key = hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()[:16]
+    # 버전 태그를 키에 포함해 fsspec 등 전이 의존성까지 포함된 새 캐시와 예전 캐시를 구분한다
+    key = hashlib.sha256(("v2\n" + "\n".join(sorted(lines))).encode()).hexdigest()[:16]
     dest = cache_root / key
     manifest = dest / "manifest.json"
     if manifest.exists():
@@ -191,13 +202,19 @@ def fetch_wheels(lines: list[str], cache_root: Path, log) -> tuple[Path | None, 
         log(f"wheels: cache hit {key} ({len(m['names'])} packages)")
         return dest, m["names"], m["failed"]
     items, failed = resolve(lines, log)
-    tmp = cache_root / f".{key}.{os.getpid()}"
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(parents=True)
+    # 모든 k8s Job 컨테이너는 PID가 1이므로 uuid를 붙여 동시 실행 충돌(PermissionError/Directory not empty)을 막는다.
+    # 공유 cache_root에 쓰기 권한이 없으면 작업 전용 임시 디렉터리로 안전하게 fallback한다.
+    use_shared_cache = True
+    tmp = cache_root / f".{key}.{uuid.uuid4().hex[:8]}"
+    try:
+        tmp.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        use_shared_cache = False
+        tmp = Path(tempfile.mkdtemp(prefix=f"wheels-{key}-"))
     names, total = [], 0
     for it in items:
         name = it["metadata"]["name"]
-        if is_preinstalled(name):
+        if is_cuda_protected(name):
             continue
         info = it.get("download_info") or {}
         url = info.get("url")
@@ -216,10 +233,19 @@ def fetch_wheels(lines: list[str], cache_root: Path, log) -> tuple[Path | None, 
         (tmp / fname).write_bytes(data)
         names.append(name)
     (tmp / "manifest.json").write_text(json.dumps({"names": names, "failed": failed}))
-    shutil.rmtree(dest, ignore_errors=True)
-    tmp.rename(dest)
+    out_dir = tmp
+    if use_shared_cache:
+        try:
+            tmp.rename(dest)
+            out_dir = dest
+        except OSError:
+            if manifest.exists():
+                shutil.rmtree(tmp, ignore_errors=True)
+                out_dir = dest
+            else:
+                out_dir = tmp
     log(f"wheels: {len(names)} packages, {total / 1e6:.1f} MB" + (f", not available: {failed}" if failed else ""))
-    return dest, names, failed
+    return out_dir, names, failed
 
 
 # ---------------------------------------------------------------- 표준 데이터셋 오프라인 준비(MNIST / FashionMNIST / CIFAR-10 / CIFAR-100)
@@ -803,7 +829,14 @@ def main() -> int:
         save_status(state="checking")
 
         if state == "SUCCEEDED":
-            return finish("succeeded", f"{n}번째 실행에서 끝까지 실행했습니다.", attempt_dir)
+            from agent.cpu_run import _check_manifest
+            manifest_ok, manifest_err = _check_manifest(attempt_dir / "files")
+            if manifest_ok:
+                return finish("succeeded", f"{n}번째 실행에서 끝까지 실행했습니다.", attempt_dir)
+            rec["state"] = "FAILED_RUNTIME"
+            rec["error"] = manifest_err
+            state = "FAILED_RUNTIME"
+            log(f"attempt {n}: fake exit 0 rejected by manifest contract ({manifest_err})")
         if state == "CANCELLED":
             return finish("cancelled", "사용자가 실행을 취소했습니다.", attempt_dir)
         if rec["time_limit"]:

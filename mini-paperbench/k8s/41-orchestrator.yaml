@@ -1,0 +1,81 @@
+# 단독 오케스트레이터: 작업 진행 루프(prepare → agent → judge → analyze → gpu/cpu-run → S3 보관)를 전담한다.
+# 웹(k8s/40-web.yaml)과 분리해 항상 1개(Recreate)만 돌리므로 웹을 다중 복제본(replicas >= 2)으로 확장할 수 있다.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchestrator
+  namespace: paperbench
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: orchestrator}
+  template:
+    metadata:
+      labels: {app: orchestrator}
+    spec:
+      serviceAccountName: web
+      containers:
+        - name: orchestrator
+          image: paperbench/web:__TAG__
+          imagePullPolicy: Never
+          command: ["python", "-m", "web.orchestrator_worker"]
+          env:
+            - name: IMAGE_TAG
+              value: "__TAG__"
+            - name: DB_POOL_SIZE
+              value: "3"
+            - name: DB_MAX_OVERFLOW
+              value: "3"
+            - name: MAX_PREPARE_JOBS
+              value: "3"
+            - name: MAX_AGENT_JOBS
+              value: "3"
+            - name: MAX_JUDGE_JOBS
+              value: "6"
+            - name: MULTI_RUN_JUDGE
+              value: "1"
+            - name: CLAUDE_START_MAX_5H
+              value: "0.80"
+            - name: CLAUDE_START_MAX_7D
+              value: "0.90"
+            - name: CLAUDE_PAUSE_AT
+              value: "0.95"
+            - name: S3_BUCKET
+              value: "__S3_BUCKET__"
+            - name: AWS_REGION
+              value: "us-east-1"
+            - name: PUBLIC_URL
+              value: "__PUBLIC_URL__"
+            - name: GPU_RUN
+              value: "__GPU_RUN__"
+            - name: MAX_GPU_RUNS
+              value: "2"
+            - name: MAX_CPU_RUNS
+              value: "1"
+          envFrom:
+            - configMapRef: {name: llm-config}
+            - secretRef: {name: web-secrets, optional: true}
+          startupProbe:
+            exec:
+              command: ["python", "-c", "import os, sys; sys.exit(0 if os.path.exists('/tmp/orchestrator_heartbeat') else 1)"]
+            periodSeconds: 15
+            failureThreshold: 24
+          livenessProbe:
+            exec:
+              command: ["python", "-c", "import os, time, sys; p='/tmp/orchestrator_heartbeat'; sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p)<120 else 1)"]
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            failureThreshold: 3
+          volumeMounts:
+            - {name: data, mountPath: /app/data}
+            - {name: results, mountPath: /app/results}
+          resources:
+            requests: {cpu: 100m, memory: 192Mi}
+            limits: {memory: 512Mi}
+      volumes:
+        - name: data
+          hostPath: {path: /data, type: DirectoryOrCreate}
+        - name: results
+          hostPath: {path: /data/results, type: DirectoryOrCreate}

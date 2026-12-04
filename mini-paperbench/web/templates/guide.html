@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+{% block title %}이용 안내 - PaperAgent{% endblock %}
+{% block content %}
+<div class="pagehead">
+  <div>
+    <h1>이용 안내</h1>
+    <p class="sub">PaperAgent가 잘 다루는 논문, 현재 실행 환경의 제약, 그리고 본질적·물리적 불가항력 논문을 미리 확인하면 시간과 LLM 사용량을 크게 아낄 수 있습니다.</p>
+  </div>
+  <a class="btn btn-primary" href="/new">새 작업 만들기</a>
+</div>
+
+<div class="guide-grid">
+  <section class="card">
+    <div class="cardhead">
+      <h2>잘 되는 논문</h2>
+      <span class="badge ok">권장</span>
+    </div>
+    <ul class="guide-list ok">
+      <li><strong>Python · PyTorch 기반 ML/DL 알고리즘 논문</strong><span class="muted small">최적화·손실함수·정규화, 소규모 비전(CIFAR/MNIST), 시계열·표 데이터, 경량 생성모델, 연합·연속학습, 모델 경량화, PINN·SciML, 경량 RL 등</span></li>
+      <li><strong>소·중규모 또는 합성 데이터셋</strong><span class="muted small">합성 데이터, 표 형식 데이터, 또는 오프라인 환경에 기본 제공되는 데이터셋(CIFAR-10, MNIST 등)</span></li>
+      <li><strong>단일 GPU · 30분 내 오프라인 실행 가능</strong><span class="muted small">외부 사전학습 가중치나 API 없이 처음부터 학습·평가 파이프라인을 끝까지 돌릴 수 있는 논문</span></li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <div class="cardhead">
+      <h2>현재 실행 환경 제약</h2>
+      <span class="badge wait">재현 범위 축소 권장</span>
+    </div>
+    <ul class="guide-list wait">
+      <li><strong>인터넷 · 외부 사전학습 가중치 · 외부 API 의존</strong><span class="muted small">현재 공용 GPU 실행 환경은 보안상 오프라인이라 HuggingFace 가중치 다운로드(CLIP, LLaVA, LLaMA 등)나 외부 API 호출이 차단됩니다.</span></li>
+      <li><strong>단일 GPU(30분) 초과 대규모 계산</strong><span class="muted small">ImageNet 전체 학습, 대규모 번역(WMT), 대형 RL 시뮬레이터(IsaacGym 등)는 핵심 표 1~2개나 소규모 데이터로 범위를 좁혀 주세요.</span></li>
+      <li><strong>Python·PyTorch 외 언어·도구 · 특수 CUDA 확장</strong><span class="muted small">C++/Rust/LLVM 컴파일러, 형식 증명기(Lean/Coq), 특수 CUDA 3D·분자동역학 패키지(PyTorch3D, OpenMM 등)는 오프라인 빌드가 실패할 수 있습니다.</span></li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <div class="cardhead">
+      <h2>본질적·물리적 불가항력</h2>
+      <span class="badge bad">비권장</span>
+    </div>
+    <ul class="guide-list bad">
+      <li><strong>실험 코드가 없는 논문</strong><span class="muted small">서베이·리뷰 논문, 순수 이론·수학 증명 논문, 관점·정책·윤리 논문, 사람 대상 연구(HCI·설문·인터뷰), 임상·생물·화학 습식 실험(Wet-lab)</span></li>
+      <li><strong>물리 장비·커널 권한이 필요한 논문</strong><span class="muted small">하드웨어·CPU/FPGA·커널·OS 논문, 실물 로봇 팔·드론·IoT·무선통신(RF/5G) 실측 논문</span></li>
+      <li><strong>데이터 접근이 불가능한 논문</strong><span class="muted small">대규모 데이터셋 수집·라벨링 자체가 핵심인 논문, 사내·병원 등 비공개·라이선스 데이터 논문, 글자를 읽을 수 없는 스캔 PDF</span></li>
+    </ul>
+  </section>
+</div>
+
+<section class="card">
+  <div class="cardhead">
+    <h2>불가항력 논문 세부 기준 (제출 전 자동 점검 대상)</h2>
+    <span class="badge bad">무료 · 0 토큰 감지</span>
+  </div>
+  <p class="muted small">아래 유형은 시스템 성능과 무관하게 클라우드 컨테이너에서 실제 재현이 어렵거나 의미가 없어, 새 작업 화면에서 사전 점검 시 경고가 표시됩니다.</p>
+  <div class="scroll-x mt-s">
+    <table class="list guide-table">
+      <thead>
+        <tr><th>구분</th><th>논문 유형</th><th>불가항력 이유</th><th>예외적으로 가능한 경우</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="badge bad">실험 없음</span></td>
+          <td><strong>서베이·리뷰 / 관점·정책·윤리</strong></td>
+          <td class="small">자체 실험이 없어 평가 항목만 비대해지고 문헌 수치를 그대로 옮겨 적게 됩니다.</td>
+          <td class="small muted">해당 없음 (자동 코드 재현 대상 외)</td>
+        </tr>
+        <tr>
+          <td><span class="badge bad">실험 없음</span></td>
+          <td><strong>순수 이론·수학 증명</strong></td>
+          <td class="small">정리·증명 위주이며 데이터셋·학습 파이프라인이 없습니다.</td>
+          <td class="small">수치 검증 항목만 <code>재현 범위</code>에 명시</td>
+        </tr>
+        <tr>
+          <td><span class="badge bad">현실 실험</span></td>
+          <td><strong>사람 대상 연구(HCI) · 임상 · Wet-lab</strong></td>
+          <td class="small">참가자 설문·인터뷰, 임상 시험, 생물·화학 실험실 측정을 코드로 대체할 수 없습니다.</td>
+          <td class="small">공개된 결과 표에 대한 통계 분석 코드만 지정</td>
+        </tr>
+        <tr>
+          <td><span class="badge bad">물리·권한</span></td>
+          <td><strong>하드웨어·커널·OS · 실물 로봇·IoT·RF</strong></td>
+          <td class="small">특수 CPU/FPGA, 커널 수정, root 권한, 실물 로봇·드론·RF 장비는 공용 컨테이너에서 측정 불가합니다.</td>
+          <td class="small">논문에 순수 소프트웨어 시뮬레이션이 있으면 그 부분만 지정</td>
+        </tr>
+        <tr>
+          <td><span class="badge bad">데이터 불가</span></td>
+          <td><strong>데이터셋 구축 중심 · 비공개·사내 데이터 · 스캔 PDF</strong></td>
+          <td class="small">수집·라벨링 과정이나 비공개 사내/병원 데이터에 접근할 수 없으며, 이미지 PDF는 본문 추출이 불가합니다.</td>
+          <td class="small">합성 데이터로 베이스라인 코드 구조만 검증하도록 지정</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<div class="split">
+  <section class="card">
+    <h2>점수와 결과를 읽는 법</h2>
+    <ul class="guide-list plain-list">
+      <li>
+        <strong>코드 검증 점수 ≠ GPU 실행 성공</strong>
+        <span class="muted small">1차 점수는 LLM이 코드를 정적으로 읽고 채점 기준 충족 여부를 판단한 결과입니다. 100%를 받아도 실제 GPU 실행에서 오프라인 가중치 누락이나 런타임 오류가 날 수 있으므로, 실행 로그와 결과 파일을 함께 확인하세요.</span>
+      </li>
+      <li>
+        <strong>GPU 실행은 최대 30분 · 오프라인 환경</strong>
+        <span class="muted small">공용 GPU(JPUShare)에서 인터넷 없이 실행됩니다. 전체 논문과 동일한 최종 수치보다는, 코드가 오류 없이 끝까지 실행되어 실제 표·그림·지표 파일을 생성하는지 확인하는 용도입니다.</span>
+      </li>
+      <li>
+        <strong>제출 전 자동 사전 점검(무료 · 0 토큰)</strong>
+        <span class="muted small">새 작업 화면에서 PDF를 고르거나 arXiv 주소를 점검하면 LLM 사용량을 쓰지 않고 위 불가항력·환경 제약에 해당하는지 미리 알려 드립니다.</span>
+      </li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>재현 범위(선택) 작성 예시</h2>
+    <p class="muted small">논문이 크거나 일부 실험이 환경상 어렵다면, 아래처럼 범위를 좁혀서 바로 시작할 수 있습니다.</p>
+    <div class="scope-examples">
+      <div class="scope-ex">
+        <div>
+          <strong>대규모 비전 논문 (예: ResNet)</strong>
+          <p class="muted small">ImageNet 전체 학습과 앙상블은 제외하고, CIFAR-10 실험(표 6)과 모델 구조 검증만 재현합니다.</p>
+        </div>
+        <a class="btn btn-sm" href="/new?scope={{ 'ImageNet 전체 학습과 앙상블은 제외하고, CIFAR-10 실험(표 6)과 모델 구조 검증만 재현'|urlencode }}">이 범위로 시작</a>
+      </div>
+      <div class="scope-ex">
+        <div>
+          <strong>사전학습·외부 API 포함 논문</strong>
+          <p class="muted small">외부 사전학습 모델 다운로드와 외부 API 평가는 제외하고, 소규모 합성 데이터로 핵심 알고리즘만 검증합니다.</p>
+        </div>
+        <a class="btn btn-sm" href="/new?scope={{ '외부 사전학습 모델 다운로드와 외부 API 평가는 제외하고, 소규모 합성 데이터로 핵심 알고리즘과 주요 수식만 검증'|urlencode }}">이 범위로 시작</a>
+      </div>
+      <div class="scope-ex">
+        <div>
+          <strong>다중 실험·사람 평가 포함 논문</strong>
+          <p class="muted small">사람 평가와 부록 실험은 제외하고, 본문 표 1과 그림 2의 핵심 비교 실험만 축소 설정으로 재현합니다.</p>
+        </div>
+        <a class="btn btn-sm" href="/new?scope={{ '사람 평가와 부록 실험은 제외하고, 본문 표 1과 그림 2의 핵심 비교 실험만 축소 설정으로 재현'|urlencode }}">이 범위로 시작</a>
+      </div>
+    </div>
+  </section>
+</div>
+{% endblock %}

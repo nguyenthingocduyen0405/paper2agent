@@ -157,6 +157,21 @@ gpu_runs = Table(
 )
 Index("ix_gpu_runs_state", gpu_runs.c.state)
 
+job_shares = Table(
+    "job_shares", md,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("token", String(64), nullable=False, unique=True),
+    Column("job_id", String(16), ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False),
+    Column("created_by", Integer, ForeignKey("users.id", ondelete="SET NULL")),
+    Column("created_at", Float, nullable=False),
+    Column("expires_at", Float),                          # NULL이면 만료 없음(절대 만료 시각)
+    Column("revoked_at", Float),                          # NULL이면 활성, 값이 있으면 즉시 무효
+    Column("view_count", Integer, nullable=False, default=0),
+    Column("last_viewed_at", Float),
+)
+Index("ix_job_shares_job", job_shares.c.job_id)
+Index("ix_job_shares_creator", job_shares.c.created_by)
+
 _engine: Engine | None = None
 _lock = threading.Lock()
 
@@ -181,8 +196,10 @@ def engine() -> Engine:
                 def _foreign_keys(dbapi_conn, _record):
                     dbapi_conn.execute("PRAGMA foreign_keys=ON")
             else:
-                eng = create_engine(u, pool_pre_ping=True, pool_size=5, max_overflow=5, pool_recycle=1800,
-                                    connect_args={"connect_timeout": 5})
+                pool_size = max(1, int(os.environ.get("DB_POOL_SIZE", "5")))
+                max_overflow = max(0, int(os.environ.get("DB_MAX_OVERFLOW", "5")))
+                eng = create_engine(u, pool_pre_ping=True, pool_size=pool_size, max_overflow=max_overflow,
+                                    pool_recycle=1800, connect_args={"connect_timeout": 5})
             md.create_all(eng)
             _add_missing_columns(eng)
             _engine = eng

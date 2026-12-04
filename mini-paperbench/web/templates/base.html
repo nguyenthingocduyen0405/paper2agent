@@ -13,6 +13,7 @@
   {% set p = request.url.path %}
   {% if p.startswith('/admin') %}{% set sec = 'admin' %}
   {% elif p == '/new' %}{% set sec = 'new' %}
+  {% elif p == '/guide' %}{% set sec = 'guide' %}
   {% elif p.startswith('/stats') or p.startswith('/papers') %}{% set sec = 'stats' %}
   {% elif p == '/account' %}{% set sec = 'account' %}
   {% else %}{% set sec = 'jobs' %}{% endif %}
@@ -30,6 +31,7 @@
     <nav class="tabs wrap" aria-label="메뉴">
       <a href="/"{% if sec == 'jobs' %} class="on" aria-current="page"{% endif %}>{% if user.role in ('admin', 'service') %}작업 목록{% else %}내 작업{% endif %}</a>
       <a href="/new"{% if sec == 'new' %} class="on" aria-current="page"{% endif %}>새 작업</a>
+      <a href="/guide"{% if sec == 'guide' %} class="on" aria-current="page"{% endif %}>이용 안내</a>
       <a href="/stats"{% if sec == 'stats' %} class="on" aria-current="page"{% endif %}>통계</a>
       {% if user.role == 'admin' %}<a href="/admin"{% if sec == 'admin' %} class="on" aria-current="page"{% endif %}>관리</a>{% endif %}
     </nav>

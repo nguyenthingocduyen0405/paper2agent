@@ -440,7 +440,11 @@ def step(job: dict, busy: dict) -> None:
             job["stage"] = "judge_wait"
             store.add_event(job, "기존 제출물을 쓰므로 코드 작성 단계를 건너뜁니다")
         elif busy["agent"] < MAX_AGENT_JOBS and _llm_ok(job, busy, "코드 작성"):
-            k8s.create_job("agent-run", agent_job(job), ["--run-id", job["id"], "--paper-dir", job["paper_dir"]])
+            args = ["--run-id", job["id"], "--paper-dir", job["paper_dir"]]
+            prof = job.get("runtime_profile")
+            if prof and prof != "pytorch-gpu":
+                args += ["--profile", prof]
+            k8s.create_job("agent-run", agent_job(job), args)
             job.update(stage="agent", agent_started_at=time.time())
             busy["agent"] += 1
             store.add_event(job, "코드 작성을 시작했습니다")
@@ -626,7 +630,8 @@ def tick() -> None:
             "agent": sum(1 for j in jobs if j["stage"] in ("agent", "repair")),
             # multi-run 모드에서는 MAX_JUDGE_JOBS개까지 동시에 검증한다
             "judge": sum(1 for j in jobs if j["stage"] in ("judge", "analyze")) + gpu.judge_count(gpu_jobs),
-            "gpu": sum(1 for j in gpu_jobs if gpu.state(j) == "running")}
+            "gpu": sum(1 for j in gpu_jobs if gpu.state(j) == "running" and gpu.profile_of(j).kind == "gpu"),
+            "cpu": sum(1 for j in gpu_jobs if gpu.state(j) == "running" and gpu.profile_of(j).kind == "cpu")}
     try:  # Claude 사용량: 이번 차례에 LLM을 쓰는 단계를 시작해도 되는지 한 번 정한다(못 읽으면 막지 않는다)
         busy["llm"] = usage_limit.gate(redis())
     except Exception:

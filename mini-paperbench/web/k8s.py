@@ -35,10 +35,14 @@ def job_name(prefix: str, run: str) -> str:
     return f"{prefix}-{run}".lower().replace("_", "-")[:63]
 
 
-def create_job(template: str, name: str, args: list[str]) -> None:
+def create_job(template: str, name: str, args: list[str], *, image: str | None = None, run_id: str | None = None) -> None:
     text = (TEMPLATES / f"{template}.yaml").read_text()
     text = (text.replace("__NAME__", name).replace("__TAG__", IMAGE_TAG)
             .replace("__ARGS__", json.dumps(args, ensure_ascii=False)))
+    if image is not None:
+        text = text.replace("__IMAGE__", image)
+    if run_id is not None:
+        text = text.replace("__RUN_ID__", run_id)
     batch, _, _ = _api()
     try:
         batch.create_namespaced_job(NAMESPACE, yaml.safe_load(text))

@@ -10,7 +10,8 @@ metadata:
 spec:
   podSelector:
     matchExpressions:
-      - {key: app, operator: NotIn, values: [web, hermes]}   # app 라벨이 없는 Job Pod도 여기에 든다
+      - {key: app, operator: NotIn, values: [web, orchestrator, hermes]}   # app 라벨이 없는 Job Pod도 여기에 든다
+      - {key: paperagent/offline, operator: NotIn, values: ["true"]}   # 오프라인 CPU Job은 46-cpu-run-network.yaml의 egress=[]만 적용
   policyTypes: [Egress]
   egress:
     - to:

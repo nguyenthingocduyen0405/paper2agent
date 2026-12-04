@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import ipaddress
 import json
 import logging
 import os
 import re
 import shutil
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -27,14 +29,100 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, OperationalError, TimeoutError as SQLAlchemyTimeoutError
 
-from web import admin, auth, blob, db, gpu, orchestrator, records, stats, store, usage_limit, views
+from web import admin, auth, blob, db, gpu, orchestrator, preflight, records, runtime_profiles, shares, stats, store, usage_limit, views
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("web")
 TICK_SEC = float(os.environ.get("TICK_SEC", "5"))
+RUN_ORCHESTRATOR = os.environ.get("RUN_ORCHESTRATOR", "1") != "0"
+LIVE_CACHE_TTL_SEC = max(0, int(os.environ.get("LIVE_CACHE_TTL_SEC", "2")))
+PREFLIGHT_CACHE_TTL_SEC = max(0, int(os.environ.get("PREFLIGHT_CACHE_TTL_SEC", "60")))
+_PREFLIGHT_SLOTS = threading.BoundedSemaphore(max(1, int(os.environ.get("PREFLIGHT_CONCURRENCY", "4"))))
+_CACHE_STRIPES = tuple(threading.Lock() for _ in range(256))
+_cache_client = None
+_cache_lock = threading.Lock()
+
+
+def _cached_html(ckey: str, ttl: int, render_fn) -> HTMLResponse:
+    """단기 Redis HTML 캐시 + 키별 single-flight 락(캐시 만료 순간 thundering herd 방지)."""
+    r = _cache_redis() if ttl > 0 else None
+    if r is None or not ckey:
+        return render_fn()
+    try:
+        hit = r.get(ckey)
+        if hit is not None:
+            return HTMLResponse(hit)
+    except Exception:
+        pass
+    stripe = _CACHE_STRIPES[hash(ckey) & 255]
+    with stripe:
+        try:
+            hit = r.get(ckey)
+            if hit is not None:
+                return HTMLResponse(hit)
+        except Exception:
+            pass
+        resp = render_fn()
+        if resp.status_code == 200:
+            try:
+                r.setex(ckey, ttl, resp.body.decode("utf-8"))
+            except Exception:
+                pass
+        return resp
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "0") == "1"   # 늘 https로만 열 때 1
+
+
+def _cache_redis():
+    """선택적 짧은 응답 캐시용 Redis 클라이언트(미설정·장애 시 조용히 None)."""
+    global _cache_client
+    url = os.environ.get("REDIS_URL", "").strip()
+    if not url:
+        return None
+    if _cache_client is not None:
+        return _cache_client
+    with _cache_lock:
+        if _cache_client is None:
+            try:
+                import redis as _redis_mod
+                _cache_client = _redis_mod.Redis.from_url(
+                    url, decode_responses=True, socket_connect_timeout=1.0, socket_timeout=1.0
+                )
+            except Exception:
+                return None
+    return _cache_client
+
+
+def _live_cache_key(job_id: str, user: dict) -> str:
+    return f"pb:live:{job_id}:u{user['id']}:{user.get('role', 'user')}"
+
+
+def _job_cache_key(job_id: str, user: dict) -> str:
+    return f"pb:job:{job_id}:u{user['id']}:{user.get('role', 'user')}"
+
+
+def _list_cache_key(user: dict) -> str:
+    return f"pb:list:u{user['id']}:{user.get('role', 'user')}"
+
+
+def _invalidate_live_cache(job_id: str, user: dict | None = None) -> None:
+    r = _cache_redis()
+    if r is None:
+        return
+    try:
+        if user is not None:
+            r.delete(_live_cache_key(job_id, user), _job_cache_key(job_id, user), _list_cache_key(user))
+        for pat in (f"pb:live:{job_id}:*", f"pb:job:{job_id}:*", "pb:list:*"):
+            for k_item in r.scan_iter(match=pat, count=50):
+                r.delete(k_item)
+    except Exception:
+        pass
+
+
+def _run_preflight_bounded(fn, *args, **kwargs):
+    with _PREFLIGHT_SLOTS:
+        return fn(*args, **kwargs)
 
 
 def _secure_cookie(request: Request) -> bool:
@@ -72,6 +160,9 @@ async def _orchestrate() -> None:
             db.reset()
             log.warning("database not ready yet: %s", str(e).splitlines()[0][:200])
             await asyncio.sleep(10)
+    if not RUN_ORCHESTRATOR:
+        log.info("web running in stateless HTTP mode (RUN_ORCHESTRATOR=0)")
+        return
     while True:
         try:
             await asyncio.to_thread(orchestrator.tick)
@@ -179,7 +270,7 @@ async def auth_middleware(request: Request, call_next):
             return RedirectResponse(f"/login?next={quote(nxt)}", status_code=303)
         request.state.user = user
         return await call_next(request)
-    except (OperationalError, DBAPIError):
+    except (OperationalError, DBAPIError, SQLAlchemyTimeoutError):
         log.exception("database error")
         return _wait_page()
 
@@ -264,9 +355,22 @@ def logout(request: Request):
     return resp
 
 
+def _account_ctx(request: Request, errors: list[str] | None = None, saved: bool = False, share_notice: str = "") -> dict:
+    user = _user(request)
+    base_url = (os.environ.get("PUBLIC_URL") or "").rstrip("/") or str(request.base_url).rstrip("/")
+    return {
+        "errors": errors or [],
+        "saved": saved,
+        "share_notice": share_notice,
+        "active_shares": shares.list_active_for_user(user["id"]),
+        "share_origin": base_url,
+    }
+
+
 @app.get("/account", response_class=HTMLResponse)
-def account_form(request: Request):
-    return _render(request, "account.html", {"errors": [], "saved": False})
+def account_form(request: Request, share_revoked: str = ""):
+    notice = "공유 링크를 중지했습니다." if share_revoked == "1" else ""
+    return _render(request, "account.html", _account_ctx(request, share_notice=notice))
 
 
 @app.post("/account")
@@ -282,13 +386,25 @@ def account_save(request: Request, current: str = Form(""), new: str = Form(""),
     elif new != confirm:
         errors.append("새 비밀번호 두 칸이 서로 다릅니다.")
     if errors:
-        return _render(request, "account.html", {"errors": errors, "saved": False}, 400)
-    auth.update_user(user["id"], password=new)  # 다른 로그인은 모두 끊긴다
+        return _render(request, "account.html", _account_ctx(request, errors=errors), 400)
+    auth.update_user(user["id"], password=new)  # 다른 로그인과 기존 공유 링크가 모두 끊긴다
     token = auth.new_session(user["id"])
-    resp = _render(request, "account.html", {"errors": [], "saved": True})
+    resp = _render(request, "account.html", _account_ctx(request, saved=True))
     resp.set_cookie(auth.COOKIE, token, max_age=auth.SESSION_SEC, httponly=True, samesite="lax",
                     secure=_secure_cookie(request), path="/")
     return resp
+
+
+@app.post("/account/shares/{share_id}/revoke")
+def account_revoke_share(request: Request, share_id: int):
+    user = _user(request)
+    info, err = shares.revoke_by_id(share_id, user)
+    if err:
+        raise HTTPException(404 if "찾을 수" in err else 403, err)
+    if info:
+        _invalidate_live_cache(info["job_id"], user)
+        log.info("share %s for job %s revoked by %s via /account", share_id, info["job_id"], user["username"])
+    return RedirectResponse("/account?share_revoked=1", status_code=303)
 
 
 def _parse_limit(text: str) -> tuple[int | None, str]:
@@ -409,23 +525,30 @@ def index(request: Request):
     user = _user(request)
     owner = request.query_params.get("owner")
     owner_id = int(owner) if user["role"] == "admin" and owner and owner.isdigit() else None
-    jobs = store.list_jobs(user, owner_id)
-    summaries = {}
-    for j in jobs:
-        try:
-            summaries[j["id"]] = views.summary(j)
-        except Exception:
-            summaries[j["id"]] = ""
-    running = any(j["status"] == "running" for j in jobs)
-    owners = {u["id"]: u["username"] for u in auth.list_users()} if user["role"] == "admin" else {}
-    return _render(request, "index.html", {"jobs": jobs, "summaries": summaries, "running": running, "owners": owners,
-                                           "owner_id": owner_id})
+
+    def _build() -> HTMLResponse:
+        jobs = store.list_jobs(user, owner_id)
+        summaries = {}
+        for j in jobs:
+            try:
+                summaries[j["id"]] = views.summary(j)
+            except Exception:
+                summaries[j["id"]] = ""
+        running = any(j["status"] == "running" for j in jobs)
+        owners = {u["id"]: u["username"] for u in auth.list_users()} if user["role"] == "admin" else {}
+        return _render(request, "index.html", {"jobs": jobs, "summaries": summaries, "running": running,
+                                               "owners": owners, "owner_id": owner_id})
+
+    if not request.query_params and LIVE_CACHE_TTL_SEC > 0:
+        return _cached_html(_list_cache_key(user), LIVE_CACHE_TTL_SEC, _build)
+    return _build()
 
 
 def _new_form(request: Request, errors: list[str] | None = None, form: dict | None = None, status: int = 200):
     admin = _user(request)["role"] == "admin"
     return _render(request, "new.html", {
         "library": store.library() if admin else [], "submissions": store.submissions() if admin else [],
+        "profiles": runtime_profiles.list_profiles(),
         "errors": errors or [], "form": form or {}, "admin": admin, "quota": _quota(_user(request)),
         "claude": _claude_usage()}, status)
 
@@ -452,8 +575,98 @@ def _quota(user: dict) -> dict | None:
 
 
 @app.get("/new", response_class=HTMLResponse)
-def new_job_form(request: Request):
-    return _new_form(request)
+def new_job_form(request: Request, scope: str = ""):
+    scope = (scope or "").strip()[:MAX_SCOPE_CHARS]
+    return _new_form(request, form={"scope_text": scope} if scope else None)
+
+
+@app.get("/guide", response_class=HTMLResponse)
+def guide_page(request: Request):
+    return _render(request, "guide.html")
+
+
+@app.post("/api/preflight")
+async def api_preflight(
+    request: Request,
+    paper_file: UploadFile | None = File(None),
+    arxiv_url: str = Form(""),
+    scope_text: str = Form(""),
+):
+    """제출 전 0-token 사전 점검(PDF/Markdown 본문 또는 arXiv 초록 기준)."""
+    _user(request)
+    scope_text = (scope_text or "").strip()[:MAX_SCOPE_CHARS]
+    arxiv_url = (arxiv_url or "").strip()
+    if paper_file is not None and paper_file.filename:
+        try:
+            data = await _read_upload(paper_file)
+        except ValueError as e:
+            return JSONResponse({"detail": str(e)}, status_code=400)
+        raw = data or b""
+        cache_key = ""
+        r = _cache_redis() if PREFLIGHT_CACHE_TTL_SEC > 0 else None
+        if r is not None:
+            h = hashlib.sha256()
+            h.update(raw)
+            h.update(b"\0")
+            h.update(paper_file.filename.encode("utf-8", errors="ignore"))
+            h.update(b"\0")
+            h.update(scope_text.encode("utf-8", errors="ignore"))
+            cache_key = f"pb:preflight:file:{h.hexdigest()[:32]}"
+            try:
+                hit = r.get(cache_key)
+                if hit:
+                    return JSONResponse(json.loads(hit))
+            except Exception:
+                pass
+        res = await asyncio.to_thread(_run_preflight_bounded, preflight.analyze_paper, raw, paper_file.filename, scope_text=scope_text)
+        if r is not None and cache_key:
+            try:
+                r.setex(cache_key, PREFLIGHT_CACHE_TTL_SEC, json.dumps(res, ensure_ascii=False))
+            except Exception:
+                pass
+        return JSONResponse(res)
+    if arxiv_url:
+        aid = _parse_arxiv_id(arxiv_url)
+        if not aid:
+            return JSONResponse(
+                {"detail": "올바른 arXiv ID 또는 주소가 아닙니다(예: 2201.02177 또는 https://arxiv.org/abs/2201.02177)."},
+                status_code=400,
+            )
+        cache_key = ""
+        r = _cache_redis() if PREFLIGHT_CACHE_TTL_SEC > 0 else None
+        if r is not None:
+            sc_h = hashlib.sha256(scope_text.encode("utf-8", errors="ignore")).hexdigest()[:16]
+            cache_key = f"pb:preflight:arxiv:{aid}:{sc_h}"
+            try:
+                hit = r.get(cache_key)
+                if hit:
+                    return JSONResponse(json.loads(hit))
+            except Exception:
+                pass
+        try:
+            title, summary, primary_cat = await asyncio.to_thread(
+                _run_preflight_bounded, preflight.fetch_arxiv_metadata, aid, _arxiv_opener
+            )
+        except ValueError as e:
+            return JSONResponse({"detail": str(e)}, status_code=400)
+        res = preflight.analyze_text(
+            f"{title}\n\n{summary}",
+            filename=f"arxiv_{aid}.pdf",
+            scope_text=scope_text,
+            is_pdf=True,
+            arxiv_category=primary_cat,
+        )
+        res["title_guess"] = title
+        res["kind"] = "arxiv"
+        if primary_cat:
+            res["arxiv_category"] = primary_cat
+        if r is not None and cache_key:
+            try:
+                r.setex(cache_key, PREFLIGHT_CACHE_TTL_SEC, json.dumps(res, ensure_ascii=False))
+            except Exception:
+                pass
+        return JSONResponse(res)
+    return JSONResponse({"detail": "점검할 논문 파일이나 arXiv 주소를 먼저 입력해 주세요."}, status_code=400)
 
 
 _ARXIV_ID_RE = re.compile(r"^(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?$")
@@ -537,6 +750,7 @@ async def create_job(
     skip_submission: str = Form(""),
     new_rubric: str = Form(""),
     scope_text: str = Form(""),
+    runtime_profile: str = Form(""),
 ):
     # 사용자는 논문 파일 또는 arXiv 링크/ID를 올린다. 예제 논문(실험용 설정)을 고르면 그것을 쓴다.
     # rubric_file, addendum_file은 화면에는 없고 API로 시험할 때만 쓴다(없으면 채점 기준을 자동으로 설계한다).
@@ -546,9 +760,13 @@ async def create_job(
     arxiv_url = arxiv_url.strip()
     source = "library" if library_key else "upload"
     scope_text = scope_text.strip()
+    runtime_profile = runtime_profile.strip()
     form = {"library_key": library_key, "arxiv_url": arxiv_url, "limit": limit, "mock": mock,
-            "skip_submission": skip_submission, "new_rubric": new_rubric, "scope_text": scope_text}
+            "skip_submission": skip_submission, "new_rubric": new_rubric, "scope_text": scope_text,
+            "runtime_profile": runtime_profile or runtime_profiles.DEFAULT_PROFILE}
     errors = []
+    if runtime_profile and not runtime_profiles.is_valid(runtime_profile):
+        errors.append("지원하지 않는 실행 환경 프로필입니다.")
     if not admin and (library_key or limit.strip() or mock or skip_submission or new_rubric):
         errors.append("실험용 설정은 관리자만 쓸 수 있습니다.")
     limit = limit.strip()
@@ -571,7 +789,8 @@ async def create_job(
 
     job_id = store.new_id()
     job = {"id": job_id, "created_at": time.time(), "status": "running", "stage": "queued",
-           "judge_run": job_id, "events": [], "user_id": user["id"], "llm_model": os.environ.get("LLM_MODEL")}
+           "judge_run": job_id, "events": [], "user_id": user["id"], "llm_model": os.environ.get("LLM_MODEL"),
+           "runtime_profile": runtime_profiles.resolve(runtime_profile).id}
     if limit:
         job["limit"] = int(limit)
     counts = None  # (전체 항목 수, 코드 구현 항목 수). 논문 준비 단계가 있으면 그 뒤에 정한다
@@ -712,25 +931,59 @@ async def create_job(
         job["submission_dir"] = (store.DATA / "agent_runs" / job_id / "submission").as_posix()
     store.add_event(job, "작업을 접수했습니다")
     store.save(job)
+    _invalidate_live_cache(job_id, user)
     log.info("job %s created by %s: %s", job_id, user["username"], job["title"])
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)
 
 
-def _job_context(request: Request, job: dict) -> dict:
+def _share_origin(request: Request) -> str:
+    return (os.environ.get("PUBLIC_URL") or "").rstrip("/") or str(request.base_url).rstrip("/")
+
+
+def _job_context(
+    request: Request,
+    job: dict,
+    *,
+    shared: bool = False,
+    share_info: dict | None = None,
+    share_base: str = "",
+) -> dict:
     ctx = views.live_context(job)
-    ctx["compare_n"] = stats.paper_job_count(job.get("paper_id"), _user(request))
+    user = _user(request)
+    ctx["shared"] = shared
+    ctx["share_base"] = share_base
+    ctx["share_origin"] = _share_origin(request)
+    if shared:
+        ctx["compare_n"] = 0
+        ctx["share_info"] = share_info
+        ctx["can_manage_share"] = False
+    else:
+        ctx["compare_n"] = stats.paper_job_count(job.get("paper_id"), user)
+        can_manage = user["role"] == "admin" or job.get("user_id") == user["id"]
+        ctx["can_manage_share"] = can_manage
+        ctx["share_info"] = shares.active_for_job(job["id"]) if can_manage else None
     return ctx
 
 
 @app.get("/jobs/{job_id}", response_class=HTMLResponse)
 def job_page(request: Request, job_id: str):
-    return _render(request, "job.html", _job_context(request, _job_or_404(request, job_id)))
+    user = _user(request)
+    return _cached_html(
+        _job_cache_key(job_id, user),
+        LIVE_CACHE_TTL_SEC,
+        lambda: _render(request, "job.html", _job_context(request, _job_or_404(request, job_id))),
+    )
 
 
 @app.get("/jobs/{job_id}/live", response_class=HTMLResponse)
 def job_live(request: Request, job_id: str):
-    """작업 상세 화면에서 진행 중일 때 몇 초마다 다시 받는 부분."""
-    return _render(request, "_live.html", _job_context(request, _job_or_404(request, job_id)))
+    """작업 상세 화면에서 진행 중일 때 몇 초마다 다시 받는 부분(사용자·역할별 짧은 Redis 캐시 + single-flight)."""
+    user = _user(request)
+    return _cached_html(
+        _live_cache_key(job_id, user),
+        LIVE_CACHE_TTL_SEC,
+        lambda: _render(request, "_live.html", _job_context(request, _job_or_404(request, job_id))),
+    )
 
 
 @app.get("/api/jobs/{job_id}")
@@ -826,6 +1079,7 @@ def job_cancel(request: Request, job_id: str, next: str = Form("")):
     reason = admin.request_cancel(job, user["username"])
     if reason:
         raise HTTPException(409, reason)
+    _invalidate_live_cache(job_id, user)
     if next.startswith("/admin/"):
         return _back(next, "", cancelled=job_id)
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)
@@ -837,6 +1091,7 @@ def job_retry(request: Request, job_id: str, next: str = Form("")):
     reason = admin.retry(_job_or_404(request, job_id), me["username"])
     if reason:
         raise HTTPException(409, reason)
+    _invalidate_live_cache(job_id, me)
     if next.startswith("/admin/"):
         return _back(next, "", retried=job_id)
     return RedirectResponse(f"/jobs/{job_id}", status_code=303)
@@ -851,6 +1106,8 @@ def job_delete(request: Request, job_id: str, next: str = Form("")):
     reason = admin.delete_job(job, me["username"])
     if reason:
         raise HTTPException(409, reason)
+    shares.revoke_for_job(job_id)
+    _invalidate_live_cache(job_id, me)
     return _back(next, "/", deleted=job_id)
 
 
@@ -924,20 +1181,25 @@ def admin_rds_stop(request: Request):
 
 
 @app.post("/jobs/{job_id}/gpu")
-def gpu_action(request: Request, job_id: str, action: str = Form("")):
-    """action: run(GPU에서 실행, 작업 화면의 실행 버튼), cancel(실행 취소)."""
+def gpu_action(request: Request, job_id: str, action: str = Form(""), profile: str = Form("")):
+    """action: run(GPU 또는 격리 CPU에서 실행), cancel(실행 취소)."""
     job = _job_or_404(request, job_id)
     _owner_or_admin(request, job)
     if action == "run":
         reason = gpu.runnable(job)
         if reason:
             raise HTTPException(409, reason)
-        gpu.request(job, _user(request))
-        log.info("job %s: GPU run requested by %s", job_id, _user(request)["username"])
+        if profile and not runtime_profiles.is_valid(profile):
+            raise HTTPException(400, "지원하지 않는 실행 환경 프로필입니다")
+        gpu.request(job, _user(request), profile=profile or None)
+        _invalidate_live_cache(job_id, _user(request))
+        log.info("job %s: runtime run requested by %s (profile=%s)", job_id, _user(request)["username"],
+                 gpu.profile_of(job).id)
     elif action == "cancel":
         reason = gpu.cancel(job)
         if reason:
             raise HTTPException(409, reason)
+        _invalidate_live_cache(job_id, _user(request))
     else:
         raise HTTPException(400, "알 수 없는 요청입니다")
     return RedirectResponse(f"/jobs/{job_id}#gpu-card", status_code=303)
@@ -962,6 +1224,167 @@ def gpu_file(request: Request, job_id: str, path: str):
     if target is None:
         raise HTTPException(404, "파일을 찾을 수 없습니다")
     headers = {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox; default-src 'none'"}
+    ctype = views.IMAGE_EXT.get(target.suffix.lower())
+    if ctype:
+        return Response(target.read_bytes(), media_type=ctype, headers=headers)
+    if target.suffix.lower() in (".txt", ".log", ".csv", ".tsv", ".json", ".jsonl", ".md", ".yaml", ".yml") \
+            and target.stat().st_size <= MAX_VIEW:
+        return PlainTextResponse(target.read_text(errors="replace"), headers=headers)
+    headers["Content-Disposition"] = f'attachment; filename="{target.name}"'
+    return Response(target.read_bytes(), media_type="application/octet-stream", headers=headers)
+
+
+# ---------- 읽기 전용 공유 링크 (방식 3: 서버 내부 로그인 필수 + 256비트 토큰) ----------
+
+_SHARE_HEADERS = {
+    "Referrer-Policy": "no-referrer",
+    "X-Robots-Tag": "noindex, nofollow",
+    "Cache-Control": "private, no-store",
+}
+
+
+def _apply_share_headers(resp: Response) -> Response:
+    for hk, hv in _SHARE_HEADERS.items():
+        resp.headers[hk] = hv
+    return resp
+
+
+def _resolve_share_or_404(request: Request, token: str, *, record_view: bool = False) -> tuple[dict, dict]:
+    ip = _client_ip(request)
+    if shares.is_404_limited(ip):
+        raise HTTPException(429, "잘못된 공유 링크 요청이 너무 많습니다. 1분 뒤에 다시 시도해 주세요.")
+    pair = shares.resolve(token, record_view=record_view)
+    if pair is None:
+        shares.note_404(ip)
+        raise HTTPException(404, "공유 링크가 없거나 만료·중지되었습니다.")
+    return pair
+
+
+@app.post("/jobs/{job_id}/share")
+def job_share_action(
+    request: Request,
+    job_id: str,
+    action: str = Form("create"),
+    expiry: str = Form("30d"),
+):
+    """소유자·관리자가 읽기 전용 공유 링크를 발급·재발급·중지한다."""
+    job = _job_or_404(request, job_id)
+    _owner_or_admin(request, job)
+    user = _user(request)
+    if action in ("create", "rotate"):
+        if expiry not in shares.EXPIRY_PRESETS:
+            raise HTTPException(400, "지원하지 않는 만료 기간입니다.")
+        info, _old = shares.create_or_rotate(job_id, user["id"], expiry)
+        log.info("share %s for job %s by %s (expiry=%s, id=%s)", action, job_id, user["username"], expiry, info["id"])
+    elif action == "revoke":
+        shares.revoke_for_job(job_id)
+        log.info("share revoked for job %s by %s", job_id, user["username"])
+    else:
+        raise HTTPException(400, "알 수 없는 요청입니다.")
+    _invalidate_live_cache(job_id, user)
+    return RedirectResponse(f"/jobs/{job_id}#share-card", status_code=303)
+
+
+@app.get("/s/{token}", response_class=HTMLResponse)
+def shared_job_page(request: Request, token: str):
+    share_info, job = _resolve_share_or_404(request, token, record_view=True)
+    resp = _cached_html(
+        shares.cache_key(token, "page"),
+        LIVE_CACHE_TTL_SEC,
+        lambda: _render(
+            request,
+            "job.html",
+            _job_context(request, job, shared=True, share_info=share_info, share_base=f"/s/{token}"),
+        ),
+    )
+    return _apply_share_headers(resp)
+
+
+@app.get("/s/{token}/live", response_class=HTMLResponse)
+def shared_job_live(request: Request, token: str):
+    share_info, job = _resolve_share_or_404(request, token)
+    resp = _cached_html(
+        shares.cache_key(token, "live"),
+        LIVE_CACHE_TTL_SEC,
+        lambda: _render(
+            request,
+            "_live.html",
+            _job_context(request, job, shared=True, share_info=share_info, share_base=f"/s/{token}"),
+        ),
+    )
+    return _apply_share_headers(resp)
+
+
+@app.get("/s/{token}/code.zip")
+def shared_download_zip(request: Request, token: str):
+    _share_info, job = _resolve_share_or_404(request, token)
+    job_id = job["id"]
+    if blob.enabled() and job.get("archived_at") and job.get("status") == "done":
+        resp = RedirectResponse(blob.presign(records.bundle_key(job), f"paperagent-{job_id}.zip"), status_code=303)
+        return _apply_share_headers(resp)
+    data = views.bundle_zip(job)
+    if data is None:
+        raise HTTPException(404, "아직 만든 코드가 없습니다")
+    return _apply_share_headers(
+        Response(data, media_type="application/zip",
+                 headers={"Content-Disposition": f'attachment; filename="paperagent-{job_id}.zip"'})
+    )
+
+
+@app.get("/s/{token}/report.md")
+def shared_download_report(request: Request, token: str):
+    _share_info, job = _resolve_share_or_404(request, token)
+    report = views.report_md(job)
+    if report is None:
+        raise HTTPException(404, "작업이 끝나야 보고서를 만들 수 있습니다")
+    return _apply_share_headers(
+        Response(report, media_type="text/markdown; charset=utf-8",
+                 headers={"Content-Disposition": f'attachment; filename="paperagent-{job["id"]}-report.md"'})
+    )
+
+
+@app.get("/s/{token}/files/{path:path}", response_class=HTMLResponse)
+def shared_view_file(request: Request, token: str, path: str):
+    _share_info, job = _resolve_share_or_404(request, token)
+    sub = _submission_dir(job)
+    target = (sub / path).resolve()
+    if not target.is_relative_to(sub) or not target.is_file():
+        raise HTTPException(404, "파일을 찾을 수 없습니다")
+    if target.stat().st_size > MAX_VIEW:
+        text = "(파일이 너무 커서 화면에 보여 줄 수 없습니다. zip으로 내려받아 확인해 주세요.)"
+    else:
+        text = target.read_text(errors="replace")
+    return _apply_share_headers(
+        _render(request, "file.html", {"job": job, "path": path, "text": text, "share_base": f"/s/{token}"})
+    )
+
+
+@app.get("/s/{token}/gpu/log")
+def shared_gpu_log(request: Request, token: str):
+    _share_info, job = _resolve_share_or_404(request, token)
+    path = views.gpu_log_path(job)
+    if path is None:
+        raise HTTPException(404, "실행 기록이 없습니다")
+    data = path.read_bytes()
+    if len(data) > 2 * MAX_VIEW:
+        data = "(앞부분 생략: 전체 기록은 코드 묶음(.zip)의 PAPERAGENT_GPU_RUN/reproduce.log에 있습니다)\n...\n".encode() \
+            + data[-2 * MAX_VIEW:]
+    return _apply_share_headers(
+        PlainTextResponse(data.decode("utf-8", errors="replace"), headers={"X-Content-Type-Options": "nosniff"})
+    )
+
+
+@app.get("/s/{token}/gpu/files/{path:path}")
+def shared_gpu_file(request: Request, token: str, path: str):
+    _share_info, job = _resolve_share_or_404(request, token)
+    target = views.gpu_output_path(job, path)
+    if target is None:
+        raise HTTPException(404, "파일을 찾을 수 없습니다")
+    headers = {
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        **_SHARE_HEADERS,
+    }
     ctype = views.IMAGE_EXT.get(target.suffix.lower())
     if ctype:
         return Response(target.read_bytes(), media_type=ctype, headers=headers)

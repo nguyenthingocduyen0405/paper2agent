@@ -1,9 +1,11 @@
 {% set st = status_label(job) %}
+{% set base = share_base or ('/jobs/' ~ job.id) %}
 {# GPU 실행 중에도 몇 초마다 다시 받는다 #}
 <div data-status="{{ 'running' if job.status == 'running' or (gpu and gpu.active) else job.status }}" data-rubric="{{ 1 if rubric else 0 }}">
   <div class="statusline">
     <span class="badge {{ st[1] }}">{{ st[0] }}</span>
     <span class="muted small">{% if job.status == 'running' %}진행 {{ elapsed }}{% else %}걸린 시간 {{ elapsed }}{% endif %}</span>
+    {% if not shared %}
     <span class="job-actions">
       {% if job.status == 'running' and not job.cancel_requested and (user.role == 'admin' or job.user_id == user.id) %}
       <form method="post" action="/jobs/{{ job.id }}/cancel" data-confirm="이 작업을 취소할까요? 지금 하던 단계를 멈춥니다. 코드를 고치던 중이면 고치기 전 코드와 첫 검증 결과로 마칩니다.">
@@ -21,11 +23,12 @@
       </form>
       {% endif %}
     </span>
+    {% endif %}
   </div>
-  {% if job.cancel_requested and job.status == 'running' %}
+  {% if not shared and job.cancel_requested and job.status == 'running' %}
   <div class="alert warn">{{ job.cancel_requested }}님이 취소를 요청했습니다. 실행 중인 Job을 멈추는 중입니다.</div>
   {% endif %}
-  {% set qw = job.quota_wait if job.status == 'running' else (gpu.quota_wait if gpu and gpu.active else none) %}
+  {% set qw = none if shared else (job.quota_wait if job.status == 'running' else (gpu.quota_wait if gpu and gpu.active else none)) %}
   {% if qw %}
   <div class="alert warn">
     <strong>Claude 사용 한도 대기 중</strong>: {{ qw.reason }}.
@@ -300,8 +303,8 @@
       <div class="card">
         <h2>결과 내려받기</h2>
         <div class="actions">
-          <a class="btn btn-primary" href="/jobs/{{ job.id }}/code.zip">코드와 보고서 (.zip)</a>
-          <a class="btn" href="/jobs/{{ job.id }}/report.md">보고서만 (.md)</a>
+          <a class="btn btn-primary" href="{{ base }}/code.zip">코드와 보고서 (.zip)</a>
+          <a class="btn" href="{{ base }}/report.md">보고서만 (.md)</a>
         </div>
         {% if gpu and gpu.attempts %}<p class="small muted mt-s">GPU 실행 기록, 고친 파일, 결과 파일은 묶음 안의 PAPERAGENT_GPU_RUN 폴더에 있습니다.</p>{% endif %}
         <h3 class="mt">받은 뒤 할 일</h3>
@@ -313,7 +316,7 @@
       </div>
 
       {# 끝난 작업에서 사용자가 원할 때만 누른다. 예전에 '직접 실행'을 고른 작업(status self)도 여기서 실행할 수 있다 #}
-      {% if gpu_can_run and (not gpu or gpu.status == 'self') and res %}
+      {% if not shared and gpu_can_run and (not gpu or gpu.status == 'self') and res %}
       <div class="card" id="gpu-card">
         <h2>GPU에서 실행해 보기</h2>
         <p class="small muted">학교 공용 GPU에서 <code>reproduce.sh</code>를 최대 {{ gpu_minutes }}분 동안 실행합니다. 오류가 나면 PaperAgent가 고쳐서 {{ gpu_fixes }}번까지 다시 실행하고, 실행 기록으로 실행·결과 항목을 검증합니다.</p>
@@ -329,12 +332,13 @@
         <h2>만든 파일</h2>
         <ul class="files">
           {% for f in res.files %}
-          <li><a href="/jobs/{{ job.id }}/files/{{ f.path }}">{{ f.path }}</a><span class="muted small">{{ f.size_label }}</span></li>
+          <li><a href="{{ base }}/files/{{ f.path }}">{{ f.path }}</a><span class="muted small">{{ f.size_label }}</span></li>
           {% endfor %}
         </ul>
       </div>
       {% endif %}
 
+      {% if not shared %}
       <div class="card">
         <h3>기록</h3>
         <ul class="events">
@@ -343,6 +347,7 @@
           {% endfor %}
         </ul>
       </div>
+      {% endif %}
     </aside>
   </div>
 </div>

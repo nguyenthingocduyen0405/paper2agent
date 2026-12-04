@@ -17,12 +17,13 @@ from sqlalchemy import select
 
 from judge.common import connect, expire_run, k, llm_paused_until
 from judge.rubric import load_leaves
-from web import db, k8s, records, store, usage_limit
+from web import db, k8s, records, runtime_profiles, store, usage_limit
 
 log = logging.getLogger("gpu")
 EXEC_CATEGORIES = ("Code Execution", "Result Analysis")
 ACTIVE = ("queued", "running", "judge_wait", "judging", "analyze")
 MAX_GPU_RUNS = int(os.environ.get("MAX_GPU_RUNS", "1"))
+MAX_CPU_RUNS = int(os.environ.get("MAX_CPU_RUNS", "2"))
 GPU_MINUTES = int(os.environ.get("GPU_RUN_MINUTES", "30"))
 GPU_MAX_FIXES = int(os.environ.get("GPU_MAX_FIXES", "2"))
 GPU_TIER = os.environ.get("GPU_TIER", "jpu-48-edu")
@@ -94,12 +95,23 @@ def _save_run(job: dict) -> None:
             "requested_at": g["requested_at"], "finished_at": g.get("finished_at")}, ["job_id", "n"])
 
 
-def request(job: dict, user: dict) -> None:
+def profile_of(job: dict) -> runtime_profiles.RuntimeProfile:
+    g = job.get("gpu") or {}
+    return runtime_profiles.resolve(g.get("profile") or job.get("runtime_profile"))
+
+
+def request(job: dict, user: dict, profile: str | None = None) -> None:
+    prof = runtime_profiles.resolve(profile or job.get("runtime_profile"))
     n = (job.get("gpu") or {}).get("n", 0) + 1
+    is_cpu = prof.kind == "cpu"
+    minutes = prof.default_minutes if is_cpu else GPU_MINUTES
+    tier = prof.id if is_cpu else GPU_TIER
+    max_fixes = 0 if is_cpu else GPU_MAX_FIXES
     job["gpu"] = {"choice": "run", "status": "queued", "n": n, "requested_at": time.time(),
                   "requested_by": user["username"], "user_id": user["id"], "exec_run": f"{job['id']}g{n}",
-                  "minutes": GPU_MINUTES, "tier": GPU_TIER, "max_fixes": GPU_MAX_FIXES}
-    store.add_event(job, f"GPU 실행을 요청했습니다({n}번째, 최대 {GPU_MINUTES}분)")
+                  "profile": prof.id, "kind": prof.kind, "minutes": minutes, "tier": tier, "max_fixes": max_fixes}
+    label = f"격리 CPU 실행({prof.short_label})" if is_cpu else "GPU 실행"
+    store.add_event(job, f"{label}을 요청했습니다({n}번째, 최대 {minutes}분)")
     store.save(job)
     _save_run(job)
 
@@ -210,21 +222,69 @@ def _quota_housekeeping(job: dict, busy: dict) -> bool:
     return False
 
 
+def _prepare_cpu_dir(job: dict) -> None:
+    """비루트(UID 1000) 격리 CPU 컨테이너가 hostPath의 gpu/ 디렉터리에 결과를 쓸 수 있게 권한을 맞춘다."""
+    gd = gpu_dir(job)
+    gd.mkdir(parents=True, exist_ok=True)
+    for stale in ("cancel", "result.json"):
+        try:
+            (gd / stale).unlink(missing_ok=True)
+        except OSError:
+            pass
+    chown = getattr(os, "chown", None)
+    if chown is None:
+        return
+    try:
+        chown(gd, 1000, 1000)
+        os.chmod(gd, 0o775)
+        for root, dirs, files in os.walk(gd):
+            for name in dirs:
+                try:
+                    chown(os.path.join(root, name), 1000, 1000)
+                except OSError:
+                    pass
+            for name in files:
+                try:
+                    chown(os.path.join(root, name), 1000, 1000)
+                except OSError:
+                    pass
+    except OSError:
+        log.debug("failed to chown %s for cpu-run", gd, exc_info=True)
+
+
 def step(job: dict, busy: dict) -> None:
     if _quota_housekeeping(job, busy):
         return
     g = job["gpu"]
     st = g["status"]
     if st == "queued":
-        if busy["gpu"] >= MAX_GPU_RUNS or not _llm_ok(job, busy, "GPU 실행"):
-            return
-        name = k8s.job_name("gpu", f"{job['id']}-{g['n']}")
-        k8s.create_job("gpu-run", name, ["--run-id", job["id"], "--submission-dir", job["submission_dir"],
-                                         "--minutes", str(g["minutes"]), "--max-fixes", str(g["max_fixes"]),
-                                         "--tier", g["tier"]])
-        g.update(status="running", started_at=time.time(), k8s_job=name)
-        busy["gpu"] += 1
-        store.add_event(job, "GPU 실행을 시작했습니다")
+        prof = profile_of(job)
+        if prof.kind == "cpu":
+            if busy.get("cpu", 0) >= MAX_CPU_RUNS:
+                return
+            _prepare_cpu_dir(job)
+            name = k8s.job_name("cpu", f"{job['id']}-{g['n']}")
+            k8s.create_job(
+                prof.template,
+                name,
+                ["--run-id", job["id"], "--submission-dir", job["submission_dir"],
+                 "--minutes", str(g["minutes"]), "--profile", prof.id],
+                image=prof.image,
+                run_id=job["id"],
+            )
+            g.update(status="running", started_at=time.time(), k8s_job=name)
+            busy["cpu"] = busy.get("cpu", 0) + 1
+            store.add_event(job, f"격리 CPU 실행({prof.short_label})을 시작했습니다")
+        else:
+            if busy["gpu"] >= MAX_GPU_RUNS or not _llm_ok(job, busy, "GPU 실행"):
+                return
+            name = k8s.job_name("gpu", f"{job['id']}-{g['n']}")
+            k8s.create_job("gpu-run", name, ["--run-id", job["id"], "--submission-dir", job["submission_dir"],
+                                             "--minutes", str(g["minutes"]), "--max-fixes", str(g["max_fixes"]),
+                                             "--tier", g["tier"]])
+            g.update(status="running", started_at=time.time(), k8s_job=name)
+            busy["gpu"] += 1
+            store.add_event(job, "GPU 실행을 시작했습니다")
 
     elif st == "running":
         kstate, detail = k8s.job_state(g["k8s_job"])

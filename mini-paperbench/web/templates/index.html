@@ -33,10 +33,23 @@
   </table>
 </div>
 {% else %}
-<div class="card empty">
+<div class="card empty empty-guide">
   <h2>아직 작업이 없습니다</h2>
-  <p class="muted">논문을 골라 첫 작업을 시작해 보세요. 코드 작성과 검증은 자동으로 진행됩니다.</p>
-  <a class="btn btn-primary" href="/new">새 작업 만들기</a>
+  <p class="muted">논문 PDF나 arXiv 주소를 올리면 채점 기준 설계, 재현 코드 작성, 자동 검증까지 진행합니다.</p>
+  <div class="guide-mini">
+    <div class="guide-mini-box ok">
+      <strong>잘 되는 논문 (권장)</strong>
+      <p class="muted small">Python·PyTorch ML/DL 알고리즘(최적화·소규모 비전·시계열·경량 생성/RL 등) · 소·중규모/합성 데이터 · 단일 GPU 30분 내 오프라인 실행</p>
+    </div>
+    <div class="guide-mini-box bad">
+      <strong>불가항력 · 환경 제약 논문</strong>
+      <p class="muted small">서베이·순수이론·관점·사람/임상/습식실험 · 하드웨어/커널/실물로봇 · 비공개데이터/스캔PDF · 인터넷(사전학습/API) 필수</p>
+    </div>
+  </div>
+  <div class="actions actions-center">
+    <a class="btn btn-primary" href="/new">새 작업 만들기</a>
+    <a class="btn" href="/guide">이용 안내 보기</a>
+  </div>
 </div>
 {% endif %}
 {% endblock %}

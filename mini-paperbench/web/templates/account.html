@@ -22,5 +22,39 @@
     </div>
     <button class="btn btn-primary" type="submit">바꾸기</button>
   </form>
+
+  <div class="card mt" id="my-shares">
+    <div class="cardhead">
+      <h2>내가 공유 중인 작업</h2>
+      <span class="muted small">{{ active_shares|length }}건</span>
+    </div>
+    {% if share_notice %}<div class="alert info">{{ share_notice }}</div>{% endif %}
+    {% if active_shares %}
+    <p class="small muted">이 서버에 로그인한 사용자에게 읽기 전용으로 열려 있는 공유 링크입니다. 언제든 여기서 한 번에 중지할 수 있습니다.</p>
+    <table class="list">
+      <thead><tr><th>작업</th><th>조회</th><th>만료</th><th>관리</th></tr></thead>
+      <tbody>
+        {% for s in active_shares %}
+        <tr>
+          <td>
+            <a href="/jobs/{{ s.job_id }}">{{ s.job_title }}</a>
+            <div class="small muted mono">{{ s.job_id }}</div>
+          </td>
+          <td class="nowrap small">{{ s.view_count }}회</td>
+          <td class="nowrap small muted">{% if s.days_left is not none %}약 {{ s.days_left }}일{% else %}만료 없음{% endif %}</td>
+          <td class="nowrap">
+            <button type="button" class="btn btn-sm" data-copy="{{ share_origin }}{{ s.path }}">복사</button>
+            <form method="post" action="/account/shares/{{ s.id }}/revoke" class="inline" data-confirm="이 공유 링크를 즉시 중지할까요?">
+              <button class="btn btn-sm btn-danger" type="submit">중지</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="small muted">현재 공유 중인 작업이 없습니다. 각 작업 상세 화면의 <strong>결과 공유</strong> 카드에서 읽기 전용 링크를 만들 수 있습니다.</p>
+    {% endif %}
+  </div>
 </div>
 {% endblock %}
