@@ -17,6 +17,11 @@ data:
   # basic: 호출 1회, 20~40개
   RUBRIC_MODE: "deep"
   RUBRIC_PARALLEL: "2"   # deep에서 동시에 세분화하는 영역 수
+  # deep에서 결과 표/그림마다 방법 × 설정 칸을 항목으로 넣고(사람 기준 PaperBench가 이렇게 적는다), 번호 붙은 식마다 항목을 둔다.
+  # 2026-12-05 PaperBench 8편: 사람 기준 Code Development 리프 포함 62.5% → 71.3%(부분 일치 포함), 정밀도 그대로, 항목 114 → 196개.
+  # 칸은 judge가 표 하나씩(최대 JUDGE_GROUP_MAX칸) 한 번에 채점한다. "0"이면 예전과 같다
+  RUBRIC_GRID: "1"
+  JUDGE_GROUP_MAX: "12"
   RATE_LIMIT_RPM: "30"
   RATE_LIMIT_TPM: "400000"
   # 워커가 죽었다고 보고 다른 워커가 항목을 가져가기까지의 시간. claude-bridge 한 번 호출(최대 600초)보다 길어야
