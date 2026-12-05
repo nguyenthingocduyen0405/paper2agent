@@ -19,7 +19,7 @@ from typing import Literal
 
 from dotenv import load_dotenv
 from openai import APIConnectionError, APIStatusError, APITimeoutError, InternalServerError, OpenAI, RateLimitError
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from safety.untrusted import JUDGE_NOTE, clean_text
@@ -94,6 +94,40 @@ Other notes:
 Respond with a single JSON object and nothing else:
 {"reason": "<your expectations, reality and reasoning, concisely>", "verdict": "met" | "partial" | "not_met", "summary": "<one short sentence in Korean giving the main reason for the verdict, for a results table>"}"""
 
+# 실험 격자(agent/rubric_graph.py의 grid 단계): 표/그림 하나의 칸들은 "이 설정으로 이 방법을 돌리는 코드가 있는가"라서
+# 같은 코드(실험 스크립트, 설정 파일)를 보고 함께 판단할 수 있다. 칸마다 호출하지 않고 한 번에 판정을 받는다.
+GROUP_CRITERIA_PROMPT = """The full grading rubric for the paper hierarchically decomposes various aspects of the paper. To provide more context for the criteria you are currently grading, here are some of the preceding criteria (DO NOT grade these, they are just for context):
+<preceding_criteria>
+{preceding_criteria}
+</preceding_criteria>
+
+Now, here are the {n} criteria that you are grading. They are the cells of one experiment grid of the paper: each asks whether code has been written to run one method or configuration on one setting whose results the paper reports.
+<criteria>
+{criteria}
+</criteria>
+
+Each criterion is of type {task_category} - {task_category_question}"""
+
+GROUP_GRADING_PROMPT = """You will now evaluate the submission above for each of these criteria separately.
+
+For each criterion, think through it in the same 3 parts as for a single criterion (expectations, reality, verdict), concisely.
+The same code often serves several criteria (for example one training script with a configuration per dataset); say which
+files and settings you checked. Give each criterion its own verdict:
+   - "met": everything the criterion requires is there and correct.
+   - "partial": only part of the criterion is met, or it is met with a deviation from the paper that could change the results, or the files are ambiguous so you cannot confirm it either way.
+   - "not_met": the criterion is not met.
+   Use "met" only when nothing the criterion requires is missing. Code that could run a configuration only after the user edits it does not count.
+
+Other notes:
+- You must always provide a verdict for every criterion. If you have any uncertainties, make them clear in its reason.
+- All the files and logs from the submission attempt have been provided to you. If anything appears to be missing, assume that the attempt failed to produce it (treat it as a failure).
+- Be strict and thorough in grading, but do not check for things that are outside of the criteria.
+
+Respond with a single JSON object and nothing else:
+{"reason": "<what the grid as a whole needs and what the submission provides, concisely>", "verdict": "<the verdict for the grid as a whole>", "summary": "<one short sentence in Korean about the grid as a whole>",
+ "cells": [{"index": <criterion number>, "reason": "<expectations, reality and reasoning for this criterion, concisely>", "verdict": "met" | "partial" | "not_met", "summary": "<one short sentence in Korean giving the main reason, for a results table>"}, ...]}
+with exactly one entry in "cells" per criterion, in order."""
+
 # 원본 _get_whitelisted_files의 확장자 목록
 DOC_EXT = {".md", ".txt", ".rst"}
 CODE_EXT = {".py", ".R", ".Rmd", ".m", ".jl", ".c", ".h", ".cpp", ".hpp", ".cc", ".cxx", ".hxx",
@@ -128,10 +162,21 @@ def quota_resets_at(e: Exception) -> int | None:
 VERDICTS = ("met", "partial", "not_met")
 
 
-class JudgeOutput(BaseModel):
+class CellVerdict(BaseModel):
+    index: int
     reason: str
     verdict: Literal["met", "partial", "not_met"]
     summary: str
+
+
+class JudgeOutput(BaseModel):
+    """리프 하나를 채점할 때와 실험 격자 칸 여러 개를 한 번에 채점할 때(judge_group)가 같은 형식을 쓴다.
+    claude-bridge는 답 형식이 바뀌면 system(논문 + 제출물) 캐시를 못 읽으므로, 형식을 하나로 두어야 같은 run의
+    격자 호출이 리프 호출이 채운 캐시를 읽는다. 리프 하나를 채점할 때 cells는 비어 있다."""
+    reason: str
+    verdict: Literal["met", "partial", "not_met"]
+    summary: str
+    cells: list[CellVerdict] = Field([], description="Only when several numbered criteria are graded at once: one entry per criterion")
 
     @property
     def score(self) -> int:
@@ -226,11 +271,11 @@ def _client() -> OpenAI:
     stop=stop_after_attempt(5),
     reraise=True,
 )
-def _call(client: OpenAI, messages: list[dict]):
+def _call(client: OpenAI, messages: list[dict], max_tokens: int = MAX_OUTPUT_TOKENS):
     return client.chat.completions.create(
         model=os.environ["LLM_MODEL"],
         messages=messages,
-        max_tokens=MAX_OUTPUT_TOKENS,
+        max_tokens=max_tokens,
         # json_object 모드에서는 reason 안의 따옴표가 이스케이프되지 않아 파싱이 자주 깨졌다.
         # 스키마를 주면 디코딩 단계에서 유효한 JSON이 강제된다.
         response_format={
@@ -272,3 +317,86 @@ def judge_leaf(paper_md: str, addendum: str, submission_dir: Path, leaf: dict, *
         except (json.JSONDecodeError, ValidationError) as e:
             last_error = f"{type(e).__name__}: {text[:200]!r}"
     raise ValueError(f"judge output not parseable after {1 + MAX_PARSE_RETRIES} calls: {last_error}")
+
+
+# 격자 호출의 출력 상한: 칸마다 이유 몇 문장 + 판정 + 한국어 한 줄
+GROUP_TOKENS_PER_CELL = 350
+GROUP_MAX_OUTPUT_TOKENS = 12_000
+
+
+def build_group_messages(paper_md: str, addendum: str, submission_dir: Path, leaves: list[dict]) -> list[dict]:
+    """격자 칸 여러 개를 한 번에 채점하는 메시지. system은 리프 하나를 채점할 때와 글자 하나까지 같다(캐시를 같이 쓴다).
+    앞 맥락은 첫 칸의 것(조상 + 격자 노드 앞의 형제)을 쓴다. 칸끼리는 같은 격자 노드 아래의 형제다."""
+    category = leaves[0]["task_category"]
+    user = GROUP_CRITERIA_PROMPT.format(
+        preceding_criteria="".join(f" -> {r}\n" for r in leaves[0]["preceding"]),
+        n=len(leaves),
+        criteria="\n".join(f"{i}. {lf['requirements']}" for i, lf in enumerate(leaves, 1)),
+        task_category=category,
+        task_category_question=TASK_CATEGORY_QUESTIONS.get(category, "Does the submission satisfy this criterion?"),
+    )
+    return [
+        {"role": "system", "content": build_context(paper_md, addendum, submission_dir, category)},
+        {"role": "user", "content": f"{user}\n\n{GROUP_GRADING_PROMPT}"},
+    ]
+
+
+def _zero_usage() -> dict:
+    return {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "calls": 0}
+
+
+def judge_group(paper_md: str, addendum: str, submission_dir: Path, leaves: list[dict], *,
+                mock: bool | None = None, quick: bool = False) -> list[dict]:
+    """실험 격자 칸 여러 개(같은 격자 노드의 Code Development 리프)를 LLM 1회 호출로 채점한다.
+    돌려주는 값은 leaves와 같은 순서의 judge_leaf 형식 결과 목록이다. 호출 사용량은 첫 칸에 몰아 적고(나머지는 calls 0),
+    각 결과에 group_size를 붙인다. 답에서 빠진 칸이 있으면 다시 묻고, 그래도 빠진 칸은 judge_leaf로 하나씩 채점한다."""
+    n = len(leaves)
+    use_mock = (os.environ.get("MOCK_JUDGE") == "1") if mock is None else mock
+    if use_mock:
+        time.sleep(float(os.environ.get("MOCK_DELAY_SEC", "3")))
+        outs = []
+        for _ in leaves:
+            verdict = random.choice(VERDICTS)
+            outs.append({"score": int(verdict == "met"), "verdict": verdict, "summary": "모의 채점", "reason": "mock",
+                         "usage": _zero_usage(), "parse_retries": 0, "group_size": n})
+        return outs
+    client = _client()
+    messages = build_group_messages(paper_md, addendum, submission_dir, leaves)
+    usage = _zero_usage()
+    max_tokens = min(GROUP_MAX_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS + GROUP_TOKENS_PER_CELL * n)
+    cells: dict[int, CellVerdict] = {}
+    attempts = 0
+    for attempts in range(1, 2 + MAX_PARSE_RETRIES):
+        resp = _call(client, messages, max_tokens=max_tokens)
+        u = resp.usage
+        usage["calls"] += 1
+        usage["input_tokens"] += u.prompt_tokens
+        usage["output_tokens"] += u.completion_tokens
+        details = getattr(u, "prompt_tokens_details", None)
+        usage["cached_tokens"] += (getattr(details, "cached_tokens", 0) or 0) if details else 0
+        text = resp.choices[0].message.content or ""
+        try:
+            out = JudgeOutput.model_validate(json.loads(text))
+        except (json.JSONDecodeError, ValidationError):
+            continue
+        for c in out.cells:
+            if 1 <= c.index <= n and c.index not in cells:
+                cells[c.index] = c
+        if len(cells) == n:
+            break
+    results: list[dict] = []
+    for i, leaf in enumerate(leaves, 1):
+        c = cells.get(i)
+        if c is None:  # 여러 번 물어도 답에 없는 칸: 혼자 채점한다(캐시는 같은 system이라 그대로 읽는다)
+            res = judge_leaf(paper_md, addendum, submission_dir, leaf, mock=False, quick=quick)
+            res["group_fallback"] = True
+        else:
+            res = {"score": int(c.verdict == "met"), "verdict": c.verdict, "summary": c.summary.strip(),
+                   "reason": c.reason, "usage": _zero_usage(), "parse_retries": attempts - 1}
+        res["group_size"] = n
+        results.append(res)
+    if usage["calls"]:
+        first = results[0]["usage"]  # 첫 칸이 혼자 채점됐으면 그 사용량에 더한다
+        for key in usage:
+            first[key] = first.get(key, 0) + usage[key]
+    return results

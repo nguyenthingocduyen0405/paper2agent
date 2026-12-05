@@ -4,6 +4,7 @@
 """
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -11,6 +12,23 @@ from redis.exceptions import ResponseError
 
 from judge.common import ACTIVE_RUNS, GROUP, RUN_TTL_SEC, connect, k
 from judge.rubric import load_leaves
+
+# 실험 격자 칸을 한 메시지(= judge 호출 1회)에 몇 개까지 묶는가. 1이면 묶지 않는다(칸마다 따로 채점)
+JUDGE_GROUP_MAX = int(os.environ.get("JUDGE_GROUP_MAX", "12"))
+
+
+def batch_leaves(leaves: list[dict], group_max: int | None = None) -> list[list[dict]]:
+    """리프를 메시지 단위로 나눈다. 같은 실험 격자(group)에 연달아 있는 리프는 group_max개씩 묶고 나머지는 하나씩."""
+    group_max = JUDGE_GROUP_MAX if group_max is None else group_max
+    out: list[list[dict]] = []
+    for leaf in leaves:
+        g = leaf.get("group")
+        prev = out[-1] if out else None
+        if g and group_max > 1 and prev and prev[0].get("group") == g and len(prev) < group_max:
+            prev.append(leaf)
+        else:
+            out.append([leaf])
+    return out
 
 
 def enqueue_run(r, run: str, paper_dir: Path, submission_dir: Path, leaves: list[dict],
@@ -37,9 +55,12 @@ def enqueue_run(r, run: str, paper_dir: Path, submission_dir: Path, leaves: list
         "quick": "1" if quick else "0",
         "created_at": time.time(),
     })
-    target.set(k(run, "total"), len(leaves))
-    for leaf in leaves:
+    target.set(k(run, "total"), len(leaves))  # 결과는 묶음이어도 리프마다 하나씩 남는다
+    for batch in batch_leaves(leaves):
+        leaf = batch[0]
         fields = {"leaf_id": leaf["id"], "leaf": json.dumps(leaf)}
+        if len(batch) > 1:
+            fields["group"] = json.dumps(batch)
         if global_queue:
             fields["run"] = run
         target.xadd(stream, fields)

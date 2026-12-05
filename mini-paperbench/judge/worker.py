@@ -38,7 +38,8 @@ from redis.exceptions import ResponseError
 
 from judge.common import (ACTIVE_RUNS, CLAIM_IDLE_SEC, GLOBAL_STREAM, GROUP, MAX_DELIVERIES,
                           MULTI_RUN_IDS, RATE_LIMIT_RPM, RATE_LIMIT_TPM, connect, k, llm_paused_until, pause_llm)
-from judge.judge import is_fatal_llm_error, is_quota_error, judge_leaf, quota_resets_at, read_submission
+from judge.judge import (GROUP_TOKENS_PER_CELL, is_fatal_llm_error, is_quota_error, judge_group, judge_leaf,
+                         quota_resets_at, read_submission)
 from judge.ratelimit import RateLimiter
 
 MAX_RUN_CACHE = 16
@@ -152,13 +153,15 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
     run = run_override or fields.get("run")
     leaf = json.loads(fields["leaf"])
     leaf_id = fields["leaf_id"]
+    # 실험 격자 칸 묶음(judge/generate_tasks.py): 한 번에 채점하고 결과는 칸마다 남긴다. 묶음이 아니면 리프 하나
+    batch = json.loads(fields["group"]) if fields.get("group") else [leaf]
 
     def log(msg: str) -> None:
         prefix = f"[{consumer} {run}]" if run_override is None and run else f"[{consumer}]"
         print(f"{prefix} {msg}", flush=True)
 
-    def save(result: dict) -> None:
-        r.hset(k(run, "results"), leaf_id, json.dumps(result, ensure_ascii=False))
+    def save(result: dict, lid: str = leaf_id) -> None:
+        r.hset(k(run, "results"), lid, json.dumps(result, ensure_ascii=False))
 
     def ack_and_trim() -> None:
         r.xack(stream, GROUP, msg_id)
@@ -175,9 +178,10 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
         # 몇 번째 배달인지 확인해서, 계속 실패하는 메시지는 실패로 기록하고 끝낸다
         info = r.xpending_range(stream, GROUP, min=msg_id, max=msg_id, count=1)
         if info and info[0]["times_delivered"] > MAX_DELIVERIES:
-            save({"leaf_id": leaf_id, "error": "max deliveries exceeded", "worker": consumer})
+            for lf in batch:
+                save({"leaf_id": lf["id"], "error": "max deliveries exceeded", "worker": consumer}, lf["id"])
             ack_and_trim()
-            log(f"gave up {leaf_id[:8]}")
+            log(f"gave up {leaf_id[:8]}" + (f" (+{len(batch) - 1} grid items)" if len(batch) > 1 else ""))
             return
 
     run_cache = cache if cache is not None else collections.OrderedDict()
@@ -195,12 +199,18 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
         ack_and_trim()
         return
     started = time.time()
-    r.rpush(k(run, "events"), json.dumps({"leaf_id": leaf_id, "worker": consumer, "event": "start", "t": started}))
+    for lf in batch:
+        r.rpush(k(run, "events"), json.dumps({"leaf_id": lf["id"], "worker": consumer, "event": "start", "t": started}))
     est = ctx["est_tokens"] if warming or not r.exists(_warm_keys(run, category)[0]) else ctx["est_tokens_warm"]
+    est += GROUP_TOKENS_PER_CELL * (len(batch) - 1)  # 묶음은 칸마다 출력이 조금씩 는다
     waited = 0.0 if ctx["mock"] else limiter.acquire(est)
     try:
-        out = judge_leaf(ctx["paper_md"], ctx["addendum"], ctx["submission_dir"], leaf,
-                         mock=ctx["mock"], quick=ctx["quick"])
+        if len(batch) > 1:
+            outs = judge_group(ctx["paper_md"], ctx["addendum"], ctx["submission_dir"], batch,
+                               mock=ctx["mock"], quick=ctx["quick"])
+        else:
+            outs = [judge_leaf(ctx["paper_md"], ctx["addendum"], ctx["submission_dir"], leaf,
+                               mock=ctx["mock"], quick=ctx["quick"])]
     except Exception as e:  # ACK하지 않는다 → CLAIM_IDLE_SEC 뒤 다른 워커(또는 자신)가 다시 가져간다
         if warming:
             warm_done(r, run, category, ok=False, consumer=consumer)
@@ -227,24 +237,31 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
     if warming:
         warm_done(r, run, category, ok=True, consumer=consumer)
     if r.exists(k(run, "total")) and not r.exists(k(run, "aborted")):
-        save({
-            "leaf_id": leaf_id,
-            "category": leaf["task_category"],
-            "requirements": leaf["requirements"],
-            "score": out["score"],
-            "verdict": out.get("verdict"),
-            "summary": out.get("summary", ""),
-            "reason": out["reason"],
-            "usage": out["usage"],
-            "parse_retries": out["parse_retries"],
-            "worker": consumer,
-            "started_at": started,
-            "finished_at": finished,
-            "ratelimit_wait_sec": round(waited, 2),
-        })
-        r.rpush(k(run, "events"), json.dumps({"leaf_id": leaf_id, "worker": consumer, "event": "done", "t": finished}))
+        for lf, out in zip(batch, outs):
+            result = {
+                "leaf_id": lf["id"],
+                "category": lf["task_category"],
+                "requirements": lf["requirements"],
+                "score": out["score"],
+                "verdict": out.get("verdict"),
+                "summary": out.get("summary", ""),
+                "reason": out["reason"],
+                "usage": out["usage"],
+                "parse_retries": out["parse_retries"],
+                "worker": consumer,
+                "started_at": started,
+                "finished_at": finished,
+                "ratelimit_wait_sec": round(waited, 2) if lf is batch[0] else 0.0,
+            }
+            if len(batch) > 1:  # 함께 채점한 칸 수. 호출 사용량은 첫 칸에만 적혀 있다
+                result["group_size"] = out.get("group_size", len(batch))
+                if out.get("group_fallback"):
+                    result["group_fallback"] = True
+            save(result, lf["id"])
+            r.rpush(k(run, "events"), json.dumps({"leaf_id": lf["id"], "worker": consumer, "event": "done", "t": finished}))
     ack_and_trim()  # 결과 저장 후 ACK + 공용 스트림이면 XDEL로 메모리 누적 방지
-    log(f"done {leaf_id[:8]} {out.get('verdict') or out['score']} {finished - started:.1f}s")
+    verdicts = " ".join(str(o.get("verdict") or o["score"]) for o in outs)
+    log(f"done {leaf_id[:8]}{f' (grid of {len(batch)})' if len(batch) > 1 else ''} {verdicts} {finished - started:.1f}s")
 
 
 def _ensure_group(r, stream: str) -> None:

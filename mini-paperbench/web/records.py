@@ -307,7 +307,8 @@ def ingest_results(job: dict, run: str | None = None, stage: str = "judge", call
         rp = store.RESULTS / f"{r}.json"
         for lid, v in (json.loads(rp.read_text()).get("leaves", {}) if rp.is_file() else {}).items():
             u = v.get("usage") or {}
-            if u:
+            # 실험 격자 칸을 한 번에 채점하면 호출 사용량은 첫 칸에만 있고 나머지는 calls 0이다: 호출로 세지 않는다
+            if u and not (u.get("calls") == 0 and v.get("group_size")):
                 calls.append({"job_id": job["id"], "stage": stage, "step": lid[:32], "model": model,
                               "calls": int(u.get("calls") or 1), "input_tokens": int(u.get("input_tokens") or 0),
                               "cached_tokens": int(u.get("cached_tokens") or 0),

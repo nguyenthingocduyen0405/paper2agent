@@ -239,6 +239,7 @@ def test_deep_rubric_graph_with_grid(tmp_path: Path, monkeypatch: pytest.MonkeyP
         "Code has been written to run MLP on CIFAR-10, as reported in Table 1."]
     assert all(x["task_category"] == "Code Development" and x["evidence_found"] for x in table1["sub_tasks"])
     assert table1["weight"] == 1  # 격자 노드는 영역 안의 다른 항목과 같은 무게 하나
+    assert table1["grid"] is True  # judge가 이 노드의 칸을 한 번에 채점한다(judge/rubric.py)
     table3 = evaluation["sub_tasks"][-1]
     assert [x["requirements"] for x in table3["sub_tasks"]] == [
         f"Code has been written to run {m} on every setting reported in Table 3 (s1, s2)." for m in "ABC"]

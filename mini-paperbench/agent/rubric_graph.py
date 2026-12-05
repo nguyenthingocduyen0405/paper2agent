@@ -490,6 +490,7 @@ def grid_nodes(grids: list[Grid], n_sections: int, normed: list[str]) -> tuple[l
         node = nodes.get((name, sec))
         if node is None:
             node = nodes[(name, sec)] = rubric_node(f"Code has been written to run every configuration reported in {name}.", [])
+            node["grid"] = True  # judge가 이 노드의 칸들을 한 번에 채점한다(judge/rubric.py의 group)
         node["sub_tasks"] += [rubric_leaf(Item(requirement=r, category="Code Development", evidence=g.evidence), normed)
                               for r in reqs]
     log = {"entries": len(grids), "nodes": len(nodes), "items": total, "per_method": per_method, "skipped": skipped}
