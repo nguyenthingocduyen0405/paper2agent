@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import traceback
@@ -38,9 +39,14 @@ SYSTEM = """You compare two grading rubrics written for reproducing the same res
 Rubric H was written by the paper's authors together with experts. Rubric G was generated automatically.
 You decide, for each item of G, whether rubric H asks for the same thing."""
 
-INSTRUCTION = """For every item of rubric G, find the nodes of rubric H that ask for the same thing:
+# G 항목 하나가 대응할 수 있는 H 노드 수 상한. 3(기본)이면 예전 측정과 같다. G 항목 하나가 사람 기준의 여러 칸을
+# 덮을 때(예: "CDC를 10-shot 과제들에서 돌린다"가 그림 칸 여러 개) 3에서 잘려 덜 센다(2026-12-05 분석).
+# 바꾸면 예전 숫자와 비교하지 말고, 예전 기준도 같은 값으로 다시 재서 나란히 적는다
+MATCH_MAX_NODES = int(os.environ.get("MATCH_MAX_NODES", "3"))
+
+INSTRUCTION = f"""For every item of rubric G, find the nodes of rubric H that ask for the same thing:
 the same method step, model or data setting, hyperparameter, experiment, metric or result.
-Choose the most specific matching nodes (deeper ids), at most 3. A node whose subtree contains the requirement also counts
+Choose the most specific matching nodes (deeper ids), at most {MATCH_MAX_NODES}. A node whose subtree contains the requirement also counts
 when no deeper listed node matches.
 
 Label each G item:

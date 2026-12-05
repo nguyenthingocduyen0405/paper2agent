@@ -189,3 +189,86 @@ def test_collapse_single():
     only = n("S", n("x"))
     collapse_single(only)
     assert [c["id"] for c in only["sub_tasks"]] == ["x"]  # 영역 노드는 그대로 둔다
+
+
+GRID_ANSWER = {"grids": [
+    # 같은 표가 두 덩어리로 온다 → 노드 하나로 모은다. 방법 이름의 공백·대소문자 중복은 뺀다
+    {"name": "Table 1", "section": 1, "methods": ["ResNet-18", " ResNet-18 ", "resnet-18", "ViT"],
+     "settings": ["CIFAR-10", "CIFAR-100"], "evidence": "report top-1 accuracy on the CIFAR-10 test set"},
+    {"name": "Table 1", "section": 1, "methods": ["MLP"], "settings": ["CIFAR-10"],
+     "evidence": "report top-1 accuracy on the CIFAR-10 test set"},
+    # 영역 번호가 틀림 → 따로 모은 영역으로
+    {"name": "Figure 2", "section": 9, "methods": ["ResNet-18"], "settings": ["ImageNet"], "evidence": "not in the paper"},
+    # 칸이 상한(4)을 넘는다 → 방법마다 한 항목
+    {"name": "Table 3", "section": 2, "methods": ["A", "B", "C"], "settings": ["s1", "s2"],
+     "evidence": "report top-1 accuracy on the CIFAR-10 test set"},
+    # 논문 전체 상한(10)을 넘는다 → 넣지 않는다
+    {"name": "Table 4", "section": 2, "methods": ["A", "B"], "settings": ["s1", "s2"], "evidence": "x"},
+    {"name": "Table 5", "section": 2, "methods": [], "settings": ["s1"], "evidence": "x"},
+]}
+
+
+def test_deep_rubric_graph_with_grid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("langgraph")
+    from agent import rubric_graph
+
+    monkeypatch.setattr(rubric_graph, "GRID", True)
+    monkeypatch.setattr(rubric_graph, "GRID_MAX_CELLS", 4)
+    monkeypatch.setattr(rubric_graph, "GRID_MAX_TOTAL", 10)
+    monkeypatch.setitem(ANSWERS, "grid", GRID_ANSWER)
+    FakeLLM.calls, FakeLLM.formats = [], []
+    monkeypatch.setattr(rubric_graph, "LLM", FakeLLM)
+    rubric, _ = rubric_graph.make_rubric_deep(tmp_path, PAPER, None)
+
+    steps = [s for s, _ in FakeLLM.calls]
+    assert steps[0] == "draft" and sorted(steps[-2:]) == ["grid", "review"]  # 검토와 격자는 마지막에 동시에
+    # 모든 단계가 같은 형식이고(캐시), 그 형식에 격자 필드가 있다
+    assert len(set(FakeLLM.formats)) == 1 and "grids" in FakeLLM.formats[0]
+    prompts = {s: m[1]["content"] for s, m in FakeLLM.calls}
+    assert "Equation 7" in prompts["review"]
+    assert "1. Training" in prompts["grid"] and "- Results with LLaMA-65B" in prompts["grid"]
+
+    train, evaluation, data, extra = rubric["sub_tasks"]
+    table1 = train["sub_tasks"][-1]
+    assert table1["requirements"] == "Code has been written to run every configuration reported in Table 1."
+    assert [x["requirements"] for x in table1["sub_tasks"]] == [
+        "Code has been written to run ResNet-18 on CIFAR-10, as reported in Table 1.",
+        "Code has been written to run ResNet-18 on CIFAR-100, as reported in Table 1.",
+        "Code has been written to run ViT on CIFAR-10, as reported in Table 1.",
+        "Code has been written to run ViT on CIFAR-100, as reported in Table 1.",
+        "Code has been written to run MLP on CIFAR-10, as reported in Table 1."]
+    assert all(x["task_category"] == "Code Development" and x["evidence_found"] for x in table1["sub_tasks"])
+    assert table1["weight"] == 1  # 격자 노드는 영역 안의 다른 항목과 같은 무게 하나
+    table3 = evaluation["sub_tasks"][-1]
+    assert [x["requirements"] for x in table3["sub_tasks"]] == [
+        f"Code has been written to run {m} on every setting reported in Table 3 (s1, s2)." for m in "ABC"]
+    # 영역 번호가 틀린 격자는 따로 모은 영역에 들어가고, 하위 항목이 하나뿐이라 리프로 접힌다
+    assert extra["requirements"] == rubric_graph.GRID_SECTION
+    assert [x["requirements"] for x in extra["sub_tasks"]] == [
+        "Code has been written to run ResNet-18 on ImageNet, as reported in Figure 2."]
+    assert extra["sub_tasks"][0]["evidence_found"] is False
+    assert all("Table 4" not in x["requirements"] for x in rubric_graph.tree_leaves(rubric))
+
+    log = json.loads((tmp_path / "prepare" / "rubric_log.json").read_text())
+    assert log["grid_enabled"] is True
+    assert log["grid"] == {"entries": 6, "nodes": 3, "items": 9, "per_method": 1,
+                           "skipped": ["Table 4: 4 items over the limit", "Table 5: empty"]}
+
+
+def test_grid_off_keeps_the_old_calls():
+    """RUBRIC_GRID를 끄면(기본) 답 형식과 검토 지시가 격자 단계가 없던 때와 같다."""
+    pytest.importorskip("langgraph")
+    from agent import rubric_graph
+
+    rg = rubric_graph.RubricGraph(None, "", [])
+    assert rg.grid_on is False and rg.answer_fmt == rubric_graph.ANSWER_FORMAT
+    assert "grids" not in json.dumps(rg.answer_fmt)
+    assert "grid" not in rg.graph.get_graph().nodes
+    text = rubric_graph.REVIEW.format(rubric="X", equations="")
+    assert "it does not count.\n  target = the number of the section" in text and "Equation" not in text
+
+
+def test_match_cap_default():
+    from agent import rubric_compare
+
+    assert rubric_compare.MATCH_MAX_NODES == 3 and "deeper ids), at most 3. A node" in rubric_compare.INSTRUCTION
