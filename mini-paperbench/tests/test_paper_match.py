@@ -76,8 +76,13 @@ def test_evidence_check_matches_agent_prepare():
     from agent import prepare
 
     text = "We train the ResNet-18 model using **Adam** with learning\nrate 1e-3 for 50 epochs."
-    for s in (text, "Ünïcode – dash", "a_b c|d"):
+    for s in (text, "Ünïcode – dash", "a_b c|d", "Intra-LPIPS $(\\uparrow)$ FFHQ $\\rightarrow$ Babies, $\\lambda$",
+              "ℓ∞ ε=4/255 ± σ", "\\mathrm{TeCoA}^{4} ${ }_{\\text {DPO }}$ $\\varepsilon$ µ",
+              "_<u>Table 4.</u>_ FARE<sup>4</sup> <br> <!-- Start of picture text --> x"):
         assert paper_match.norm(s) == prepare._norm(s)
+    assert paper_match.NORM_SYMBOLS == prepare.NORM_SYMBOLS and paper_match.NORM_VARIANTS == prepare.NORM_VARIANTS
+    assert paper_match.NORM_FORMAT.pattern == prepare.NORM_FORMAT.pattern
+    assert paper_match.NORM_TAG.pattern == prepare.NORM_TAG.pattern
     for quote in ("train the ResNet-18 model using Adam", "train the ResNet-18 ... for 50 epochs", "too short",
                   "completely fabricated sentence from nowhere"):
         assert paper_match._found(quote, paper_match.norm(text)) == prepare.evidence_found(quote, [prepare._norm(text)])
@@ -87,6 +92,16 @@ def test_evidence_check_matches_agent_prepare():
     assert len(quotes) == 30
     assert paper_match.evidence_ratio(quotes, reformatted(a)) >= paper_match.MIN_EVIDENCE
     assert paper_match.evidence_ratio(quotes, paper_text(2)) == 0.0
+
+
+def test_repeated_caption_counts_once():
+    """격자의 칸들은 표 caption 하나를 같이 단다: 그 caption이 비율을 좌우하지 않게 한 번만 센다."""
+    a = paper_text(1)
+    rub = rubric_from(a, n=5)
+    cap = rub["sub_tasks"][0]["sub_tasks"][0]["paper_evidence"]
+    rub["sub_tasks"][0]["sub_tasks"] += [{"id": f"c{i}", "requirements": f"cell {i}", "task_category": "Code Development",
+                                         "sub_tasks": [], "paper_evidence": cap, "evidence_found": True} for i in range(40)]
+    assert len(paper_match.rubric_quotes(rub)) == 5
 
 
 # ---------------------------------------------------------------- DB

@@ -9,7 +9,9 @@
                   사람 기준(PaperBench)은 이 칸들을 하나하나 적는데 우리 기준은 방법마다 한 항목만 적어서 많이 놓쳤다
                   (2026-12-05: bridging-data-gaps에서 놓친 리프 26개 중 25개, fre 223개 중 201개).
                   같은 설정에서 review에는 "논문 번호가 붙은 식마다 항목 하나" 규칙을 더한다(sapg의 식 2, 7, 8을 놓쳤다).
-                  격자 노드는 영역 안에서 가중치 1인 하위 노드 하나라서 칸이 많아도 점수를 독차지하지 않는다
+                  격자 노드는 영역 안에서 가중치 1인 하위 노드 하나라서 칸이 많아도 점수를 독차지하지 않는다.
+                  칸의 근거 문장은 표 번호로 원문에서 찾은 caption을 그대로 쓰고, 본문이 가리키지 않는 부록 표는
+                  칸을 만들지 않고 항목 하나로 묶는다(agent/paper_layout.py, GRID_APPENDIX)
   finish          빈 노드를 정리하고 (격자 노드를 붙이고) PaperBench 형식 루트로 묶는다
 세분화 그래프 (영역 하나)
   split           1회차: 초안의 모든 항목을 본다. 한 번에 확인할 수 없는 항목은 하위 항목으로 나눈다
@@ -44,6 +46,7 @@ from langgraph.types import Send
 from pydantic import BaseModel, Field
 
 from agent.llm import LLM
+from agent.paper_layout import PaperLayout
 from agent.prepare import (COUNT_RULE_FREE, INSTRUCTION_TEMPLATE, SYSTEM, Item, OutOfScope, Section, _norm,
                            draft_problem, rubric_leaf, rubric_node, rubric_root, tree_leaves, write_atomic)
 
@@ -56,6 +59,12 @@ GRID = os.environ.get("RUBRIC_GRID", "0") == "1"
 # 논문 전체가 상한을 넘으면 그 뒤의 표는 넣지 않는다(rubric_log.json에 남는다)
 GRID_MAX_CELLS = int(os.environ.get("RUBRIC_GRID_MAX_CELLS", "40"))
 GRID_MAX_TOTAL = int(os.environ.get("RUBRIC_GRID_MAX_TOTAL", "120"))
+# 본문이 가리키지 않는 부록 표(agent/paper_layout.py): collapse = 표마다 항목 하나(기본), cells = 다른 표처럼 칸마다 항목.
+# 2026-12-06, 8편: 사람 기준과 맞지 않은 칸 112개 중 98개가 부록 표였다. 묶으면(저장한 LLM 답으로 다시 만들어 잼)
+# 항목 196 -> 187개, 사람 기준에 있는 항목 비율 77.6 -> 81.0%(맞음만 51.7 -> 53.8%), 사람 기준 리프 덮은 비율은 그대로.
+# 빼지 않고 하나로 묶는 까닭: 다른 15편에서는 사람 기준이 부록의 결과 표를 적은 논문이 2편 있었다(lbcs, stay-on-topic)
+GRID_APPENDIX = os.environ.get("RUBRIC_GRID_APPENDIX", "collapse")
+GRID_LIST_MAX = 12  # 묶은 항목 문장에 이름을 적는 방법/설정 수
 
 DRAFT = (INSTRUCTION_TEMPLATE.format(count_rule=COUNT_RULE_FREE)
          + '\nPut the answer in "title", "sections" and "out_of_scope"; leave "items" and "edits" empty.')
@@ -215,8 +224,9 @@ class SectionState(TypedDict, total=False):
 class RubricGraph:
     """논문 하나의 채점 기준을 만드는 그래프. run_dir은 <paper>/prepare."""
 
-    def __init__(self, run_dir: Path | None, system: str, normed: list[str]):
+    def __init__(self, run_dir: Path | None, system: str, normed: list[str], paper_md: str = ""):
         self.run_dir, self.system, self.normed = run_dir, system, normed
+        self.layout = PaperLayout(paper_md) if paper_md else None  # 격자: caption과 부록 표 찾기
         self.grid_on = GRID
         self.answer_model = GridAnswer if GRID else Answer
         self.answer_fmt = answer_format(self.answer_model)
@@ -374,7 +384,7 @@ class RubricGraph:
             ans = self.ask("grid", GRID_PROMPT.format(sections=listing, out_of_scope=oos))
         except ValueError:
             return {"grids": [], "log": {"grid": "invalid answer, skipped"}}
-        nodes, log = grid_nodes(ans.grids, len(secs), self.normed)
+        nodes, log = grid_nodes(ans.grids, len(secs), self.normed, self.layout)
         return {"grids": nodes, "log": {"grid": log}}
 
     def finish(self, state: RubricState) -> dict:
@@ -460,17 +470,34 @@ def _uniq(names: list[str]) -> list[str]:
     return out
 
 
-def grid_nodes(grids: list[Grid], n_sections: int, normed: list[str]) -> tuple[list[tuple[int | None, dict]], dict]:
+def _listing(names: list[str]) -> str:
+    shown = ", ".join(names[:GRID_LIST_MAX])
+    return shown + (f" and {len(names) - GRID_LIST_MAX} more" if len(names) > GRID_LIST_MAX else "")
+
+
+def grid_nodes(grids: list[Grid], n_sections: int, normed: list[str],
+               layout: PaperLayout | None = None) -> tuple[list[tuple[int | None, dict]], dict]:
     """LLM이 준 격자(표/그림마다 방법 × 설정)를 채점 기준 노드로 만든다. 칸 문장은 코드가 쓴다(LLM이 칸을 빼먹지 않게).
     같은 표/그림이 여러 덩어리로 오면(일부 방법만 일부 설정에서 돌린 경우) 노드 하나에 모은다.
-    돌려주는 값: [(붙일 영역 순번 1.. 또는 None(영역 번호가 틀림), 노드)], 기록"""
+    layout(논문 원문)이 있으면 근거 문장은 원문의 caption을 그대로 쓰고(못 찾으면 LLM이 적은 문장), 본문이 가리키지 않는
+    부록 표는 GRID_APPENDIX=collapse일 때 칸 대신 항목 하나로 묶는다. 묶은 항목은 다른 표의 칸을 다 넣은 뒤에 넣는다.
+    돌려주는 값: [(붙일 영역 순번 1.. 또는 None(영역 번호가 틀림), 노드 또는 리프)], 기록"""
     nodes: dict[tuple[str, int | None], dict] = {}
+    appendix: dict[tuple[str, int | None], dict] = {}
     seen_reqs: set[str] = set()
-    total, per_method, skipped = 0, 0, []
+    total, per_method, skipped, captions = 0, 0, [], 0
     for g in grids:
         name, methods, settings = " ".join(g.name.split()), _uniq(g.methods), _uniq(g.settings)
         if not name or not methods or not settings:
             skipped.append(f"{name or '?'}: empty")
+            continue
+        ref = layout.locate(name) if layout else None
+        evidence = ref.caption if ref and ref.caption else g.evidence
+        captions += bool(ref and ref.caption)
+        sec = g.section if 1 <= g.section <= n_sections else None
+        if ref and ref.appendix_only and GRID_APPENDIX == "collapse":
+            a = appendix.setdefault((name, sec), {"methods": [], "settings": [], "evidence": evidence})
+            a["methods"], a["settings"] = _uniq(a["methods"] + methods), _uniq(a["settings"] + settings)
             continue
         if len(methods) * len(settings) <= GRID_MAX_CELLS:
             reqs = [f"Code has been written to run {m} on {s}, as reported in {name}." for m in methods for s in settings]
@@ -486,15 +513,27 @@ def grid_nodes(grids: list[Grid], n_sections: int, normed: list[str]) -> tuple[l
             continue
         seen_reqs.update(reqs)
         total += len(reqs)
-        sec = g.section if 1 <= g.section <= n_sections else None
         node = nodes.get((name, sec))
         if node is None:
             node = nodes[(name, sec)] = rubric_node(f"Code has been written to run every configuration reported in {name}.", [])
             node["grid"] = True  # judge가 이 노드의 칸들을 한 번에 채점한다(judge/rubric.py의 group)
-        node["sub_tasks"] += [rubric_leaf(Item(requirement=r, category="Code Development", evidence=g.evidence), normed)
+        node["sub_tasks"] += [rubric_leaf(Item(requirement=r, category="Code Development", evidence=evidence), normed)
                               for r in reqs]
-    log = {"entries": len(grids), "nodes": len(nodes), "items": total, "per_method": per_method, "skipped": skipped}
-    return [(sec, node) for (_, sec), node in nodes.items()], log
+    out: list[tuple[int | None, dict]] = [(sec, node) for (_, sec), node in nodes.items()]
+    for (name, sec), a in appendix.items():  # 부록 표: 표마다 항목 하나(격자 노드가 아니라 리프)
+        req = (f"Code has been written to run every configuration reported in {name}, an appendix result: "
+               f"{_listing(a['methods'])} on {_listing(a['settings'])}.")
+        if req in seen_reqs:
+            continue
+        if total + 1 > GRID_MAX_TOTAL:
+            skipped.append(f"{name}: over the limit")
+            continue
+        seen_reqs.add(req)
+        total += 1
+        out.append((sec, rubric_leaf(Item(requirement=req, category="Code Development", evidence=a["evidence"]), normed)))
+    log = {"entries": len(grids), "nodes": len(nodes), "items": total, "per_method": per_method, "skipped": skipped,
+           "captions_from_paper": captions, "appendix_tables": [name for name, _ in appendix]}
+    return out, log
 
 
 def paper_system(paper_md: str, addendum: str | None) -> str:
@@ -509,7 +548,7 @@ def make_rubric_deep(paper_dir: Path, paper_md: str, addendum: str | None) -> tu
     """(PaperBench 형식 채점 기준, 논문 제목)"""
     run_dir = paper_dir / "prepare"
     run_dir.mkdir(exist_ok=True)
-    rg = RubricGraph(run_dir, paper_system(paper_md, addendum), [_norm(s) for s in (paper_md, addendum) if s])
+    rg = RubricGraph(run_dir, paper_system(paper_md, addendum), [_norm(s) for s in (paper_md, addendum) if s], paper_md)
     t = time.time()
     out = rg.graph.invoke({"log": {}}, config={"max_concurrency": PARALLEL, "recursion_limit": 50})
     log = {**out["log"], "parallel": PARALLEL, "grid_enabled": rg.grid_on, "sec": round(time.time() - t, 1)}

@@ -437,10 +437,14 @@ def rubric_view(job: dict) -> dict | None:
                  for leaf in leaves(group)]
         sections.append({"name": group["requirements"] if group is not root else "", "items": items})
     items = [i for s in sections for i in s["items"]]
-    with_ev = [i for i in items if i["evidence"]]
+    # 근거 문장은 같은 문장을 한 번만 센다(격자의 칸들은 표 caption 하나를 같이 단다). agent/prepare.py의 evidence_counts와 같다
+    sentences: dict[str, bool] = {}
+    for i in items:
+        if i["evidence"]:
+            t = " ".join(i["evidence"]["text"].split())
+            sentences[t] = sentences.get(t, False) or i["evidence"]["found"]
     return {"sections": sections, "total": len(items), "code_dev": sum(1 for i in items if i["cat"][1] == "cd"),
-            "evidence": {"total": len(with_ev), "found": sum(1 for i in with_ev if i["evidence"]["found"])}
-            if with_ev else None,
+            "evidence": {"total": len(sentences), "found": sum(sentences.values())} if sentences else None,
             "auto": bool(job.get("rubric_auto")) or job.get("rubric_origin") == "auto",
             "reused_from": job.get("rubric_from") if not job.get("rubric_auto") else None,
             # 채점 기준을 만들 때 평가에서 뺀 부분(공개 자원으로 할 수 없는 실험)과 사용자가 적은 재현 범위
@@ -908,7 +912,7 @@ def report_md(job: dict) -> str | None:
                  "영역마다 확인할 수 있는 세부 항목을 정했습니다.")
         if rub.get("evidence"):
             ev = rub["evidence"]
-            L.append(f"항목마다 그 기준이 나온 논문 문장을 함께 적었고, {ev['total']}개 중 {ev['found']}개는 "
+            L.append(f"항목마다 그 기준이 나온 논문 문장을 함께 적었고, 서로 다른 문장 {ev['total']}개 중 {ev['found']}개는 "
                      "논문 원문에서 같은 문장을 찾아 확인했습니다. 찾지 못한 문장은 부록에 표시해 두었습니다.")
     elif rub:
         L.append("서버에 준비된 채점 기준을 썼습니다(PaperBench 예제는 논문 저자가 만든 기준).")

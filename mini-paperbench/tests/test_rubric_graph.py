@@ -253,7 +253,75 @@ def test_deep_rubric_graph_with_grid(tmp_path: Path, monkeypatch: pytest.MonkeyP
     log = json.loads((tmp_path / "prepare" / "rubric_log.json").read_text())
     assert log["grid_enabled"] is True
     assert log["grid"] == {"entries": 6, "nodes": 3, "items": 9, "per_method": 1,
-                           "skipped": ["Table 4: 4 items over the limit", "Table 5: empty"]}
+                           "skipped": ["Table 4: 4 items over the limit", "Table 5: empty"],
+                           "captions_from_paper": 0, "appendix_tables": []}  # 이 논문에는 caption도 References도 없다
+
+
+LAYOUT_PAPER = "\n".join([
+    "We report top-1 accuracy on the CIFAR-10 test set after training (Table 1); Table 8 has the step sizes.",
+    "Table 1. Top-1 accuracy $(\\uparrow)$ of each model on CIFAR.",
+    "\\section*{References}",
+    "He, K. et al. Deep residual learning. 2016.",
+    "Table 6. Accuracy with $\\lambda$ from 0.1 to 1 on CIFAR-10.",
+    "Table 8. Step sizes for every model.",
+])
+
+
+def test_grid_nodes_use_paper_captions_and_fold_appendix_tables(monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("langgraph")
+    from agent import rubric_graph
+    from agent.paper_layout import PaperLayout
+    from agent.prepare import _norm
+
+    G = rubric_graph.Grid
+    grids = [
+        # 본문 표: LLM은 caption을 유니코드로 적었다 → 원문 caption을 그대로 쓴다
+        G(name="Table 1", section=1, methods=["ResNet-18", "ViT"], settings=["CIFAR-10"],
+          evidence="Top-1 accuracy (↑) of each model on CIFAR."),
+        # 본문이 가리키지 않는 부록 표: 칸 대신 항목 하나. 두 덩어리로 와도 하나
+        G(name="Table 6", section=2, methods=["ResNet-18"], settings=["lambda=0.1", "lambda=1"], evidence="x"),
+        G(name="Table 6", section=2, methods=["ViT"], settings=["lambda=0.1"], evidence="x"),
+        # 부록이지만 본문이 가리킨다 → 칸을 만든다
+        G(name="Table 8", section=2, methods=["A", "B"], settings=["s1"], evidence="Step sizes for every model."),
+        # caption을 못 찾는다 → LLM이 적은 문장, 부록으로 보지 않는다
+        G(name="Figure 3", section=1, methods=["A"], settings=["s1"], evidence="not in the paper at all"),
+    ]
+    layout = PaperLayout(LAYOUT_PAPER)
+    out, log = rubric_graph.grid_nodes(grids, 2, [_norm(LAYOUT_PAPER)], layout)
+    by_req = {node["requirements"]: (sec, node) for sec, node in out}
+
+    sec, t1 = by_req["Code has been written to run every configuration reported in Table 1."]
+    assert sec == 1 and t1["grid"] is True and len(t1["sub_tasks"]) == 2
+    assert all(c["paper_evidence"] == "Table 1. Top-1 accuracy $(\\uparrow)$ of each model on CIFAR." and c["evidence_found"]
+               for c in t1["sub_tasks"])
+    sec, t8 = by_req["Code has been written to run every configuration reported in Table 8."]
+    assert t8["grid"] is True and [c["requirements"] for c in t8["sub_tasks"]] == [
+        "Code has been written to run A on s1, as reported in Table 8.",
+        "Code has been written to run B on s1, as reported in Table 8."]
+    folded = [(s, n) for s, n in out if "appendix result" in n["requirements"]]
+    assert len(folded) == 1
+    sec, t6 = folded[0]
+    assert sec == 2 and not t6["sub_tasks"] and "grid" not in t6 and t6["task_category"] == "Code Development"
+    assert t6["requirements"] == ("Code has been written to run every configuration reported in Table 6, an appendix result: "
+                                  "ResNet-18, ViT on lambda=0.1, lambda=1.")
+    assert t6["paper_evidence"].startswith("Table 6. Accuracy with $\\lambda$") and t6["evidence_found"]
+    _, f3 = by_req["Code has been written to run every configuration reported in Figure 3."]
+    assert f3["sub_tasks"][0]["paper_evidence"] == "not in the paper at all" and not f3["sub_tasks"][0]["evidence_found"]
+    assert log["captions_from_paper"] == 4 and log["appendix_tables"] == ["Table 6"] and log["items"] == 6
+
+    # GRID_APPENDIX=cells: 부록 표도 다른 표처럼 칸을 만든다(예전 동작)
+    monkeypatch.setattr(rubric_graph, "GRID_APPENDIX", "cells")
+    out2, log2 = rubric_graph.grid_nodes(grids, 2, [_norm(LAYOUT_PAPER)], layout)
+    t6_cells = [n for _, n in out2 if n["requirements"].endswith("reported in Table 6.")]
+    assert len(t6_cells) == 1 and len(t6_cells[0]["sub_tasks"]) == 3 and log2["appendix_tables"] == []
+
+
+def test_folded_item_lists_at_most_twelve_names():
+    pytest.importorskip("langgraph")
+    from agent import rubric_graph
+
+    assert rubric_graph._listing([f"m{i}" for i in range(15)]) == ", ".join(f"m{i}" for i in range(12)) + " and 3 more"
+    assert rubric_graph._listing(["a", "b"]) == "a, b"
 
 
 def test_grid_off_keeps_the_old_calls():

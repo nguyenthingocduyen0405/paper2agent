@@ -36,7 +36,9 @@ MIN_ITEMS, MAX_ITEMS = 20, 40
 # PaperBench 논문 가운데 가장 긴 것이 약 19만 자다.
 MAX_PAPER_CHARS = 250_000
 MIN_PAPER_CHARS = 2_000
-REFERENCES_RE = re.compile(r"^#{1,6}\s*(\d+\.?\s*)?(references|bibliography|참고\s*문헌)\b.*$", re.I | re.M)
+# pymupdf4llm은 "## **References**"처럼 굵게 표시를 붙인다(2026-12-06: PDF 23편 중 22편). 예전 규칙은 1편만 잡아
+# 250k자가 넘는 PDF가 참고문헌을 잘라 보지도 못하고 실패했다
+REFERENCES_RE = re.compile(r"^#{1,6}\s*(?:\*\*|__)?\s*(\d+\.?\s*)?(references|bibliography|참고\s*문헌)\b.*$", re.I | re.M)
 
 SYSTEM = """You are an expert ML researcher who writes grading rubrics for paper reproductions, in the style of the PaperBench benchmark.
 A reproduction is a codebase written from scratch that implements the paper's methods and experiments.
@@ -156,9 +158,38 @@ def first_heading(md: str) -> str | None:
     return " ".join(m.group(1).replace("*", "").split()) if m else None
 
 
+# 원문 대조에서 LaTeX와 유니코드를 같게 본다. 논문 markdown은 기호를 LaTeX로($(\uparrow)$, $\lambda$), LLM은 유니코드로(↑, λ)
+# 적곤 해서, 원문에 있는 문장도 못 찾았다고 나왔다(2026-12-05: 격자 칸 근거의 caption 대부분). 양쪽 모두 기호는 LaTeX 이름으로
+# 바꾸고, 글자 모양만 바꾸는 명령(\mathrm, \text ...)은 지운다. web/paper_match.py의 norm과 같아야 한다(테스트가 확인한다).
+NORM_SYMBOLS = {
+    "↑": " uparrow ", "↓": " downarrow ", "→": " rightarrow ", "←": " leftarrow ", "⇒": " Rightarrow ", "↔": " leftrightarrow ",
+    "∞": " infty ", "ℓ": " ell ", "±": " pm ", "×": " times ", "≤": " leq ", "≥": " geq ", "≈": " approx ", "∈": " in ",
+    "∇": " nabla ", "∑": " sum ", "∏": " prod ", "√": " sqrt ", "∼": " sim ", "∂": " partial ",
+    "α": "alpha", "β": "beta", "γ": "gamma", "δ": "delta", "ε": "epsilon", "ϵ": "epsilon", "ζ": "zeta", "η": "eta",
+    "θ": "theta", "ϑ": "theta", "κ": "kappa", "λ": "lambda", "μ": "mu", "ν": "nu", "ξ": "xi", "π": "pi", "ρ": "rho",
+    "σ": "sigma", "τ": "tau", "φ": "phi", "ϕ": "phi", "χ": "chi", "ψ": "psi", "ω": "omega", "Γ": "Gamma", "Δ": "Delta",
+    "Θ": "Theta", "Λ": "Lambda", "Σ": "Sigma", "Φ": "Phi", "Ψ": "Psi", "Ω": "Omega"}
+NORM_VARIANTS = {r"\varepsilon": r"\epsilon", r"\varphi": r"\phi", r"\vartheta": r"\theta", r"\varrho": r"\rho"}
+NORM_FORMAT = re.compile(
+    r"\\(text|textrm|textbf|textit|texttt|mathrm|mathbf|mathit|mathcal|mathbb|mathsf|mathtt|boldsymbol|bm|operatorname|"
+    r"emph|left|right|big|Big|bigg|Bigg|displaystyle|scriptstyle|hat|tilde|bar|overline|widehat|widetilde)(?![a-zA-Z])")
+# PDF 변환(pymupdf4llm)이 넣는 HTML 태그와 주석(<sup>4</sup>, <u>, <!-- Start of picture text -->): 글자로 남기면 "sup", "br"이
+# 원문에 끼어 태그 없이 옮긴 문장을 못 찾는다. agent/paper_layout.py의 TAG와 같다(caption은 태그를 떼고 옮긴다)
+NORM_TAG = re.compile(r"<!--.*?-->|</?(?:sup|sub|u|b|i|em|strong|mark|s|del|code|span|br)\s*/?>", re.I | re.S)
+
+
+def _symbols(text: str) -> str:
+    return "".join(NORM_SYMBOLS.get(ch, ch) for ch in text)
+
+
 def _norm(text: str) -> str:
-    """원문 대조용: 글자와 숫자만 남긴다. PDF 변환이 남긴 줄바꿈, 하이픈, 굵게(**), 표 구분선(|) 차이를 없앤다."""
-    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", text).lower())
+    """원문 대조용: 글자와 숫자만 남긴다. PDF 변환이 남긴 줄바꿈, 하이픈, 굵게(**), 표 구분선(|), HTML 태그 차이를 없애고,
+    LaTeX와 유니코드 기호를 같게 본다(위 NORM_SYMBOLS). NFKC는 ℓ을 l로 바꾸므로 기호는 NFKC 앞뒤로 바꾼다."""
+    text = unicodedata.normalize("NFKC", _symbols(NORM_TAG.sub(" ", text)))
+    for a, b in NORM_VARIANTS.items():
+        text = text.replace(a, b)
+    text = _symbols(NORM_FORMAT.sub(" ", text))
+    return re.sub(r"[\W_]+", "", text.lower())
 
 
 def evidence_found(quote: str, sources: list[str]) -> bool:
@@ -183,6 +214,17 @@ def rubric_leaf(item: Item, normed: list[str]) -> dict:
     n["paper_evidence"] = " ".join(item.evidence.split())
     n["evidence_found"] = evidence_found(item.evidence, normed)
     return n
+
+
+def evidence_counts(leaves: list[dict]) -> tuple[int, int]:
+    """(원문에서 찾은 근거 문장 수, 근거 문장 수). 같은 문장은 한 번만 센다: 격자의 칸들은 표 caption 하나를 같이 단다.
+    web/views.py의 rubric_summary도 같은 방법으로 센다."""
+    seen: dict[str, bool] = {}
+    for leaf in leaves:
+        text = " ".join((leaf.get("paper_evidence") or "").split())
+        if text:
+            seen[text] = seen.get(text, False) or bool(leaf.get("evidence_found"))
+    return sum(seen.values()), len(seen)
 
 
 def tree_leaves(node: dict) -> list[dict]:
@@ -300,12 +342,12 @@ def main() -> None:
         rubric["addendum_sha"] = scope_sha(addendum)
         write_atomic(rubric_path, json.dumps(rubric, ensure_ascii=False, indent=2))
         leaves = tree_leaves(rubric)
-        found = sum(1 for leaf in leaves if leaf["evidence_found"])
+        found, total = evidence_counts(leaves)
         meta.update(title=title.strip() or meta.get("title"), rubric_generated=True, rubric_mode=RUBRIC_MODE,
-                    evidence_found=found, evidence_total=len(leaves), out_of_scope=len(rubric["out_of_scope"]))
+                    evidence_found=found, evidence_total=total, out_of_scope=len(rubric["out_of_scope"]))
         code_dev = sum(1 for leaf in leaves if leaf["task_category"] == "Code Development")
         print(f"rubric.json: {len(rubric['sub_tasks'])} sections, {len(leaves)} items ({code_dev} Code Development), "
-              f"evidence found in the paper for {found}/{len(leaves)}", flush=True)
+              f"evidence found in the paper for {found}/{total} distinct sentences", flush=True)
     if not rubric_path.exists():
         raise SystemExit("rubric.json is missing (run with --make-rubric to generate it)")
 

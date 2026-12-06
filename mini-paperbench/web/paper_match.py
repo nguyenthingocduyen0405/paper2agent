@@ -61,9 +61,35 @@ def loads(text: str | None) -> list[int]:
     return json.loads(text) if text else []
 
 
+# agent/prepare.py의 NORM_SYMBOLS, NORM_VARIANTS, NORM_FORMAT과 같다(web 이미지에는 agent 패키지가 없어 옮겨 적었다.
+# tests/test_paper_match.py가 두 norm이 같은 결과를 내는지 확인한다)
+NORM_SYMBOLS = {
+    "↑": " uparrow ", "↓": " downarrow ", "→": " rightarrow ", "←": " leftarrow ", "⇒": " Rightarrow ", "↔": " leftrightarrow ",
+    "∞": " infty ", "ℓ": " ell ", "±": " pm ", "×": " times ", "≤": " leq ", "≥": " geq ", "≈": " approx ", "∈": " in ",
+    "∇": " nabla ", "∑": " sum ", "∏": " prod ", "√": " sqrt ", "∼": " sim ", "∂": " partial ",
+    "α": "alpha", "β": "beta", "γ": "gamma", "δ": "delta", "ε": "epsilon", "ϵ": "epsilon", "ζ": "zeta", "η": "eta",
+    "θ": "theta", "ϑ": "theta", "κ": "kappa", "λ": "lambda", "μ": "mu", "ν": "nu", "ξ": "xi", "π": "pi", "ρ": "rho",
+    "σ": "sigma", "τ": "tau", "φ": "phi", "ϕ": "phi", "χ": "chi", "ψ": "psi", "ω": "omega", "Γ": "Gamma", "Δ": "Delta",
+    "Θ": "Theta", "Λ": "Lambda", "Σ": "Sigma", "Φ": "Phi", "Ψ": "Psi", "Ω": "Omega"}
+NORM_VARIANTS = {r"\varepsilon": r"\epsilon", r"\varphi": r"\phi", r"\vartheta": r"\theta", r"\varrho": r"\rho"}
+NORM_FORMAT = re.compile(
+    r"\\(text|textrm|textbf|textit|texttt|mathrm|mathbf|mathit|mathcal|mathbb|mathsf|mathtt|boldsymbol|bm|operatorname|"
+    r"emph|left|right|big|Big|bigg|Bigg|displaystyle|scriptstyle|hat|tilde|bar|overline|widehat|widetilde)(?![a-zA-Z])")
+NORM_TAG = re.compile(r"<!--.*?-->|</?(?:sup|sub|u|b|i|em|strong|mark|s|del|code|span|br)\s*/?>", re.I | re.S)
+
+
+def _symbols(text: str) -> str:
+    return "".join(NORM_SYMBOLS.get(ch, ch) for ch in text)
+
+
 def norm(text: str) -> str:
-    """원문 대조용: 글자와 숫자만 남긴다. agent/prepare.py의 _norm과 같아야 한다(근거 문장을 찾은 방법이 같아야 한다)."""
-    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", text).lower())
+    """원문 대조용: 글자와 숫자만 남기고 HTML 태그를 지우고 LaTeX와 유니코드 기호를 같게 본다.
+    agent/prepare.py의 _norm과 같아야 한다(근거 문장을 찾은 방법이 같아야 한다)."""
+    text = unicodedata.normalize("NFKC", _symbols(NORM_TAG.sub(" ", text)))
+    for a, b in NORM_VARIANTS.items():
+        text = text.replace(a, b)
+    text = _symbols(NORM_FORMAT.sub(" ", text))
+    return re.sub(r"[\W_]+", "", text.lower())
 
 
 def _found(quote: str, normed: str) -> bool:
@@ -73,13 +99,17 @@ def _found(quote: str, normed: str) -> bool:
 
 
 def rubric_quotes(rubric: dict) -> list[str]:
-    """채점 기준 리프의 근거 문장 가운데 설계할 때 원문에서 그대로 찾은 것."""
-    out = []
+    """채점 기준 리프의 근거 문장 가운데 설계할 때 원문에서 그대로 찾은 것. 같은 문장은 한 번만 넣는다:
+    격자의 칸들은 표 caption 하나를 같이 달아서, 그대로 두면 caption 하나가 비율을 좌우한다."""
+    out: list[str] = []
+    seen: set[str] = set()
 
     def walk(n: dict) -> None:
         if not n.get("sub_tasks"):
-            if n.get("evidence_found") and n.get("paper_evidence"):
-                out.append(n["paper_evidence"])
+            q = " ".join((n.get("paper_evidence") or "").split())
+            if n.get("evidence_found") and q and q not in seen:
+                seen.add(q)
+                out.append(q)
             return
         for c in n["sub_tasks"]:
             walk(c)

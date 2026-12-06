@@ -24,6 +24,41 @@ def test_prepare_first_heading_and_fit_paper():
 
     with pytest.raises(SystemExit):
         prepare.fit_paper("X" * (prepare.MAX_PAPER_CHARS + 100))
+    # PDF 변환(pymupdf4llm)의 굵은 제목도 참고문헌으로 본다
+    bold = prepare.fit_paper(body + "\n## **References**\n" + ("R" * 5000))
+    assert len(bold) <= prepare.MAX_PAPER_CHARS and "References" not in bold
+
+
+def test_evidence_written_with_unicode_symbols_is_found_in_latex():
+    """2026-12-05 실제 caption들: 원문은 LaTeX, LLM은 유니코드로 옮겨 적었다. 둘을 같게 본다."""
+    cases = [
+        ("Table 1. Intra-LPIPS $(\\uparrow)$ results for both DDPM and GAN-based baselines are presented for 10 -shot image",
+         "Intra-LPIPS (↑) results for both DDPM and GAN-based baselines are presented for 10-shot image"),
+        ("Table 7. Effects of training iteration in FFHQ $\\rightarrow$ Sunglasses case in terms of FID and Intra-LPIPS.",
+         "Effects of training iteration in FFHQ → Sunglasses case in terms of FID and Intra-LPIPS."),
+        ("Table 13. Sensitivity analyses regarding the trade-off parameter $\\lambda$ (see Eqn. (5)) in our FOA.",
+         "Sensitivity analyses regarding the trade-off parameter λ (see Eqn. (5)) in our FOA."),
+        ("Table 5. Un-aligning Llama2 ${ }_{\\text {DPo }}$. By \"turning on\" gating components",
+         "Un-aligning Llama2 DPO. By \"turning on\" gating components"),
+        ("results for targeted $\\ell_{\\infty}$-attacks with $\\varepsilon=4/255$", "results for targeted ℓ∞-attacks with ε=4/255"),
+        ("PDF text keeps the symbols: λ = 0.1 and ℓ∞ attacks", "PDF text keeps the symbols: $\\lambda$ = 0.1 and $\\ell_\\infty$ attacks"),
+    ]
+    for paper, quote in cases:
+        assert prepare.evidence_found(quote, [prepare._norm(paper)]), quote
+    assert not prepare.evidence_found("Effects of training iteration in FFHQ → Babies case", [prepare._norm(cases[1][0])])
+    assert prepare._norm("Table~1 and **Adam**") == "table1andadam"  # ~ (LaTeX 붙임 공백)는 기호로 바꾸지 않는다
+    # PDF 변환의 HTML 태그와 주석은 글자로 치지 않는다(태그 없이 옮긴 문장도 찾는다)
+    pdf = "_<u>Table 4.</u>_ Efficiency of FARE<sup>4</sup> on<br>ImageNet <!-- Start of picture text --> plots"
+    assert prepare.evidence_found("Table 4. Efficiency of FARE4 on ImageNet plots", [prepare._norm(pdf)])
+    assert prepare._norm("a <dalmatian> b") == "adalmatianb"  # 아는 태그만 지운다
+
+
+def test_evidence_counts_count_each_sentence_once():
+    leaves = [{"paper_evidence": "caption of table 1", "evidence_found": True}] * 40 + [
+        {"paper_evidence": "caption  of table 1", "evidence_found": True},  # 공백만 다르면 같은 문장
+        {"paper_evidence": "a sentence the paper does not have", "evidence_found": False},
+        {"paper_evidence": "", "evidence_found": False}, {"requirements": "no evidence"}]
+    assert prepare.evidence_counts(leaves) == (1, 2)
 
 
 def test_prepare_evidence_and_build_rubric():

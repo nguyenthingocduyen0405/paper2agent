@@ -22,6 +22,9 @@ data:
   # 칸은 judge가 표 하나씩(최대 JUDGE_GROUP_MAX칸) 한 번에 채점한다. "0"이면 예전과 같다
   RUBRIC_GRID: "1"
   JUDGE_GROUP_MAX: "12"
+  # 본문이 가리키지 않는 부록 표는 칸 대신 항목 하나로 묶는다(collapse). 2026-12-06 같은 8편: 항목 196 → 187개,
+  # 사람 기준에 있는 항목 비율 77.6 → 81.0%, 덮은 비율 그대로. "cells"면 부록 표도 칸마다 항목(12-05 동작)
+  RUBRIC_GRID_APPENDIX: "collapse"
   RATE_LIMIT_RPM: "30"
   RATE_LIMIT_TPM: "400000"
   # 워커가 죽었다고 보고 다른 워커가 항목을 가져가기까지의 시간. claude-bridge 한 번 호출(최대 600초)보다 길어야
