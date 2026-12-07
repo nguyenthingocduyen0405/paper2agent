@@ -57,6 +57,28 @@ scripts/collect.sh                  # VM 안에서
 sudo systemctl stop k3s       # 클러스터 끄기 (다시 켤 때: sudo systemctl start k3s)
 ```
 
+## EKS에서 실행하기 (쓰지 않을 때는 꺼 둔다)
+
+같은 매니페스트를 Amazon EKS에도 올릴 수 있다. EKS 컨트롤 플레인은 시간당 요금이 붙고 멈출 수 없어서
+(노드를 0대로 줄여도 계속 나간다) Learner Lab 세션이 끝난 뒤에도 크레딧이 나간다. 그래서 쓰지 않을 때는
+노드를 지워 잠시 꺼 두거나(컨트롤 플레인 요금만 남는다) 클러스터까지 지우고, 필요할 때 스크립트로 다시 켠다.
+
+```bash
+# 내 PC(Git Bash)에서. AWS CLI 자격 증명은 Learner Lab의 AWS Details 값
+K3S_SSH="ssh -i <키> ubuntu@<k3s 노드 주소>" scripts/eks_up.sh   # 만들기와 배포, 약 16분
+scripts/eks_down.sh --pause                                      # 잠시 끄기: 노드와 LoadBalancer만 지운다
+scripts/eks_down.sh                                              # 다 지우기, 약 11분 (--purge: ECR 저장소도 지운다)
+```
+
+- 클러스터 역할과 노드 역할 모두 LabRole을 쓴다. Learner Lab은 IAM 역할을 만들 수 없어서, 역할을 만드는 eksctl 대신 AWS CLI를 쓴다.
+- 이미지: k3s 노드에 있는 이미지를 다시 빌드하지 않고 ECR(`paperbench/web`, `judge-worker`, `agent`)로 옮긴다.
+- Job 템플릿: 이미지 주소만 ECR로 바꾼 템플릿을 ConfigMap `job-templates`로 `/app/k8s/jobs`에 덮어 쓴다. 앱 코드는 바꾸지 않는다.
+- 외부 공개: `k8s/56-web-public.yaml`(Service type LoadBalancer). 시험 배포라 http만 연다.
+- 운영 비밀과 데이터는 넣지 않는다: RDS 대신 `/data`의 SQLite, S3 없음, claude-bridge와 Claude 토큰 없음. 그래서 확인은 LLM을 부르지 않는 작업(예제 논문 + 기존 제출물 + 모의 채점)으로 한다.
+- `/data`는 노드 디스크(hostPath)다. 노드 1대라 k3s와 같다. 운영으로 쓰려면 EBS CSI 드라이버의 PVC, 자기 도메인과 ACM 인증서(또는 지금처럼 Caddy와 고정 IP)가 필요하다.
+- 확인 결과(2026-12-04): Kubernetes 1.37, 노드 1대(t3.large, Amazon Linux 2023). 모든 Pod가 ECR 이미지로 떴고, LoadBalancer 주소로 로그인해 합성 논문 예제(ClipSign-SGD, 기존 제출물, 모의 채점, 23개 항목)를 제출하자 27초 만에 완료됐다. orchestrator가 EKS에서 Job을 만들고 ECR 이미지로 실행하는 것도 확인했다.
+- Windows에서 실행할 때: `kubectl.exe`는 `/dev/stdin`을 읽지 못하고 Git Bash는 `/`로 시작하는 인자를 Windows 경로로 바꾼다. 스크립트가 둘 다 처리한다.
+
 ## 구조
 
 | 리소스 | 하는 일 |
