@@ -98,6 +98,11 @@ scripts/eks_down.sh                                              # 다 지우기
 - 로드 밸런서: ALB는 HTTPS에 도메인과 ACM 인증서가 필요해서, Elastic IP를 붙일 수 있는 NLB(L4)를 쓴다. HTTPS는 노드마다 뜬
   Caddy가 EFS의 같은 인증서로 푼다. 공개 주소(`https://<IP>.sslip.io`)는 그대로다. 클라이언트 IP는 그대로 넘어간다(로그인 잠금).
 - 노드 디스크에 남는 것: Redis(AOF는 쓰기가 잦아 EFS에 두지 않는다)와 Hermes는 라벨 `paperagent/primary=true`(bootstrap.sh를 돌린 노드)에 묶인다.
+- 나눠 놓기: 웹과 Caddy는 노드마다 반드시 하나씩(DoNotSchedule), judge 워커는 되도록 고르게 둔다. 노드가 내려갔다 돌아오면
+  스케줄러는 옮겨 간 Pod를 되돌리지 않으므로, descheduler(`k8s/addons/descheduler-v0.37.0.yaml`, 5분마다)가 규칙을 어긴 Pod만 내보내 다시 나눈다.
+- 장애 시험(2026-12-10, 노드 2의 k3s와 컨테이너를 모두 멈춤, 0.5초마다 요청): 400개 중 392개 성공. 실패 8개는 멈춘 뒤 18~42초 사이
+  (NLB health check가 노드를 빼기 전 시간 초과 4개, 웹 Pod 목록이 갱신되기 전 502 4개). 그 뒤 8분 동안 모두 성공.
+  다시 나누는 동안(descheduler가 Pod 5개 이동) 요청 200개는 모두 성공했다.
 - 아직 한 곳에만 있는 것: k3s 서버(컨트롤 플레인), CoreDNS, Redis, 오케스트레이터가 노드 1에 있다. 노드 2가 내려가면 NLB health check가
   20초 안에 빼고 Pod가 노드 1로 옮겨 가므로 서비스는 계속된다(그 사이 일부 요청은 실패할 수 있다). 노드 1이 내려가면 노드 2의 Caddy가
   이름(web)을 찾지 못하므로 서비스가 멈춘다. 이것까지 없애려면 k3s 서버 3대(또는 2대 + 외부 datastore RDS), CoreDNS 2개, ElastiCache가 필요하다.

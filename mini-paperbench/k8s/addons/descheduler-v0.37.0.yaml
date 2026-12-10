@@ -1,0 +1,159 @@
+# Descheduler v0.37.0 (kubernetes-sigs/descheduler, k8s 1.37용): 노드가 내려갔다 돌아온 뒤 한쪽으로 몰린 Pod를 다시 나눈다.
+# 스케줄러는 Pod를 처음 놓을 때만 규칙을 본다. 노드 2가 내려가면 그 Pod들이 노드 1로 옮겨 가고, 노드 2가 돌아와도 그대로 있다.
+# 그러면 다음 장애 때 한 노드만 남는다(2026-12-10 장애 시험에서 확인). 그래서 5분마다 paperbench의 topologySpreadConstraints
+# (웹, Caddy, judge 워커)를 어긴 Pod만 골라 내보내고, 스케줄러가 비어 있는 노드에 다시 놓게 한다.
+# - 다른 Pod는 건드리지 않는다: Redis, 오케스트레이터, claude-bridge, Job에는 분산 규칙이 없어서 대상이 아니다.
+# - nodeFit: 옮겨 갈 노드에 자리가 있을 때만 내보낸다.
+# - PodsWithLocalStorage 보호를 끈다: Caddy가 설정 폴더로 emptyDir를 써서, 끄지 않으면 Caddy를 옮기지 못한다.
+# RBAC은 upstream(kubernetes/base/rbac.yaml) 그대로이고 Role만 kube-system에 둔다. bootstrap.sh가 노드가 2대 이상일 때 적용한다.
+---
+kind: ClusterRole
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: descheduler-cluster-role
+rules:
+- apiGroups: ["events.k8s.io"]
+  resources: ["events"]
+  verbs: ["create", "update"]
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "watch", "list"]
+- apiGroups: [""]
+  resources: ["namespaces"]
+  verbs: ["get", "watch", "list"]
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "watch", "list"]
+- apiGroups: [""]
+  resources: ["pods/eviction"]
+  verbs: ["create"]
+- apiGroups: ["scheduling.k8s.io"]
+  resources: ["priorityclasses"]
+  verbs: ["get", "watch", "list"]
+- apiGroups: ["policy"]
+  resources: ["poddisruptionbudgets"]
+  verbs: ["get", "watch", "list"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["create", "update"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  resourceNames: ["descheduler"]
+  verbs: ["get", "patch", "delete"]
+- apiGroups: ["metrics.k8s.io"]
+  resources: ["nodes", "pods"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims"]
+  verbs: ["get", "watch", "list"]
+---
+kind: Role
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  name: descheduler-role
+  namespace: kube-system
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: descheduler-sa
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: descheduler-cluster-role-binding
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: descheduler-cluster-role
+subjects:
+  - name: descheduler-sa
+    kind: ServiceAccount
+    namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: descheduler-role-binding
+  namespace: kube-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: descheduler-role
+subjects:
+  - name: descheduler-sa
+    kind: ServiceAccount
+    namespace: kube-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: descheduler-policy-configmap
+  namespace: kube-system
+data:
+  policy.yaml: |
+    apiVersion: "descheduler/v1alpha2"
+    kind: "DeschedulerPolicy"
+    profiles:
+      - name: paperagent-spread
+        pluginConfig:
+          - name: "DefaultEvictor"
+            args:
+              nodeFit: true
+              podProtections:
+                defaultDisabled: ["PodsWithLocalStorage"]
+          - name: "RemovePodsViolatingTopologySpreadConstraint"
+            args:
+              constraints: ["DoNotSchedule", "ScheduleAnyway"]
+              namespaces:
+                include: ["paperbench"]
+        plugins:
+          balance:
+            enabled: ["RemovePodsViolatingTopologySpreadConstraint"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: descheduler-cronjob
+  namespace: kube-system
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: 600
+      template:
+        metadata:
+          name: descheduler-pod
+        spec:
+          priorityClassName: system-cluster-critical
+          containers:
+          - name: descheduler
+            image: registry.k8s.io/descheduler/descheduler:v0.37.0
+            volumeMounts:
+            - mountPath: /policy-dir
+              name: policy-volume
+            command: ["/bin/descheduler"]
+            args: ["--policy-config-file", "/policy-dir/policy.yaml", "--v", "3"]
+            resources:
+              requests: {cpu: 50m, memory: 64Mi}
+              limits: {memory: 256Mi}
+            securityContext:
+              allowPrivilegeEscalation: false
+              capabilities: {drop: [ALL]}
+              privileged: false
+              readOnlyRootFilesystem: true
+              runAsNonRoot: true
+          restartPolicy: "Never"
+          serviceAccountName: descheduler-sa
+          volumes:
+          - name: policy-volume
+            configMap:
+              name: descheduler-policy-configmap

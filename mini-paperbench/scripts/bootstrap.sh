@@ -218,6 +218,10 @@ for pv in paperagent-data paperagent-caddy; do
   fi
 done
 sed -e "s/__EFS_ID__/$EFS_ID/g" "$STORAGE" | $KUBECTL apply -f -
+# 노드가 2대 이상이면: 노드가 내려갔다 돌아온 뒤 한쪽에 몰린 웹, Caddy, judge 워커를 5분마다 다시 나눈다
+if [ "$NODE_COUNT" -gt 1 ]; then
+  $KUBECTL apply -f k8s/addons/descheduler-v0.37.0.yaml
+fi
 MANIFESTS="k8s/10-configmap.yaml k8s/20-redis.yaml"
 [ "$USE_BRIDGE" = 1 ] && MANIFESTS="$MANIFESTS k8s/25-claude-bridge.yaml"
 # 임시 공개 주소(Cloudflare quick tunnel)는 .env에 PUBLIC_TUNNEL=1이 있을 때만 연다
