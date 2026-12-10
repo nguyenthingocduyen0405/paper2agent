@@ -60,9 +60,17 @@ spec:
       labels: {app: web}
     spec:
       serviceAccountName: web
-      # 노드마다 나눠 띄운다: 한 노드가 내려가도 다른 노드의 웹이 받는다(노드가 하나면 그 노드에 모두 뜬다)
+      # 노드마다 하나씩(반드시): 한 노드가 내려가도 다른 노드의 웹이 받는다. 노드가 하나면 그 노드에 모두 뜬다.
+      # ScheduleAnyway(권장)로는 스케줄러가 자원 점수 때문에 둘 다 한 노드에 놓은 적이 있다(2026-12-10).
+      # nodeTaintsPolicy: Honor = 내려간 노드(unreachable taint)는 세지 않는다. 그래야 대신 뜰 Pod가 남은 노드에 뜬다.
+      # matchLabelKeys: pod-template-hash = 새 버전 Pod끼리만 센다(배포 중 옛 Pod 때문에 새 Pod가 막히지 않게).
       topologySpreadConstraints:
-        - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway, labelSelector: {matchLabels: {app: web}}}
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          nodeTaintsPolicy: Honor
+          labelSelector: {matchLabels: {app: web}}
+          matchLabelKeys: [pod-template-hash]
       containers:
         - name: web
           image: paperbench/web:__TAG__

@@ -67,6 +67,9 @@ def test_frontends_spread_across_nodes():
         assert dep["spec"]["replicas"] == n
         tsc = _pod_spec(dep)["topologySpreadConstraints"][0]
         assert tsc["topologyKey"] == "kubernetes.io/hostname" and tsc["labelSelector"]["matchLabels"]["app"] == app
+        if app in ("web", "caddy"):   # 입구는 노드마다 반드시 하나씩, 내려간 노드는 세지 않는다
+            assert tsc["whenUnsatisfiable"] == "DoNotSchedule" and tsc["nodeTaintsPolicy"] == "Honor"
+            assert tsc["matchLabelKeys"] == ["pod-template-hash"]
     caddy = next(d for d in _docs("57-caddy.yaml") if d["kind"] == "Deployment")
     vols = {v["name"]: v for v in _pod_spec(caddy)["volumes"]}
     assert vols["caddy-data"]["persistentVolumeClaim"]["claimName"] == "paperagent-caddy"
