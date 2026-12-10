@@ -181,9 +181,11 @@ cmd_nlb() {
   lb=$(aws_ elbv2 describe-load-balancers --names paperagent-nlb --query "LoadBalancers[0].LoadBalancerArn" --output text 2>/dev/null | sed 's/^None$//' || true)
   if [ -z "$lb" ]; then
     # 공개 주소는 노드 1의 Elastic IP(.env의 PUBLIC_URL). NLB를 만들 때만 붙일 수 있으므로 노드 1에서 떼어 NLB에 준다
+    # 찾는 순서: 노드 1에 붙은 것 → 지난번에 단 태그(paperagent-public, 도중에 실패해 떨어져 있을 때) → EIP_ALLOC
     alloc=$(aws_ ec2 describe-addresses --filters "Name=instance-id,Values=$PRIMARY" --query "Addresses[0].AllocationId" --output text | sed 's/^None$//')
+    [ -n "$alloc" ] || alloc=$(aws_ ec2 describe-addresses --filters "Name=tag:Name,Values=paperagent-public" --query "Addresses[0].AllocationId" --output text | sed 's/^None$//')
     alloc=${alloc:-${EIP_ALLOC:-}}
-    [ -n "$alloc" ] || { echo "ERROR: 노드 1에 Elastic IP가 없다. EIP_ALLOC=<eipalloc-...>로 줄 수 있다"; exit 1; }
+    [ -n "$alloc" ] || { echo "ERROR: 공개 주소로 쓸 Elastic IP를 찾지 못했다. EIP_ALLOC=<eipalloc-...>로 줄 수 있다"; exit 1; }
     eip=$(aws_ ec2 describe-addresses --allocation-ids "$alloc" --query "Addresses[0].PublicIp" --output text)
     aws_ ec2 create-tags --resources "$alloc" --tags Key=Name,Value=paperagent-public
     maps=("SubnetId=$(default_subnet "$PRIMARY_AZ"),AllocationId=$alloc")
@@ -194,8 +196,13 @@ cmd_nlb() {
     local assoc
     assoc=$(aws_ ec2 describe-addresses --allocation-ids "$alloc" --query "Addresses[0].AssociationId" --output text | sed 's/^None$//')
     [ -n "$assoc" ] && aws_ ec2 disassociate-address --association-id "$assoc"
-    lb=$(aws_ elbv2 create-load-balancer --name paperagent-nlb --type network --scheme internet-facing --ip-address-type ipv4 \
-      --subnet-mappings "${maps[@]}" --query "LoadBalancers[0].LoadBalancerArn" --output text)
+    if ! lb=$(aws_ elbv2 create-load-balancer --name paperagent-nlb --type network --scheme internet-facing --ip-address-type ipv4 \
+        --subnet-mappings "${maps[@]}" --query "LoadBalancers[0].LoadBalancerArn" --output text) || [ -z "$lb" ]; then
+      # 만들지 못했으면 공개 주소가 끊긴 채로 두지 않는다: Elastic IP를 노드 1에 다시 붙인다
+      echo "ERROR: NLB를 만들지 못했다. Elastic IP $eip를 $PRIMARY_NAME에 다시 붙인다"
+      aws_ ec2 associate-address --allocation-id "$alloc" --instance-id "$PRIMARY" >/dev/null
+      exit 1
+    fi
   fi
   # NLB는 기본으로 자기 AZ의 대상에만 보낸다. Elastic IP가 붙은 AZ로 들어온 연결도 다른 AZ 노드로 가게 교차 영역 분산을 켠다
   aws_ elbv2 modify-load-balancer-attributes --load-balancer-arn "$lb" --attributes Key=load_balancing.cross_zone.enabled,Value=true >/dev/null

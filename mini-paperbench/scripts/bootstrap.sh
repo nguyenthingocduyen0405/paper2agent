@@ -123,17 +123,20 @@ for img in $IMAGES; do
       $CTR images export - "docker.io/$ref" | sudo docker load -q
     fi
     sudo docker tag "$ref" "$remote"
-    sudo docker push -q "$remote" >/dev/null && echo "pushed: $remote"
+    sudo docker push -q "$remote" >/dev/null   # 실패하면 여기서 멈춘다(다른 노드가 이 이미지를 받을 수 없다)
+    echo "pushed: $remote"
     $CTR images tag --force "docker.io/$ref" "$remote" >/dev/null
   fi
 done
+# docker login이 남긴 12시간짜리 토큰을 디스크(/root/.docker/config.json)에 두지 않는다
+[ -n "$IMAGE_REGISTRY" ] && sudo docker logout "$IMAGE_REGISTRY" >/dev/null
 
 # 4. /data: 논문·JudgeEval·합성 논문을 받아서 /data에 둔다. Pod는 PVC paperagent-data(k8s/15-storage-*.yaml)로 같은 곳을 본다.
 #    EFS_ID가 있으면 /data는 EFS의 /data 폴더다(이 노드에도 마운트해 백업과 운영 스크립트가 그대로 /data를 읽는다).
 step "4/6 /data"
 if [ -n "$EFS_ID" ]; then
   EFS_DNS="$EFS_ID.efs.$AWS_REGION.amazonaws.com"
-  NFS_OPTS="nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport"   # AWS 권장 값
+  NFS_OPTS="nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport,lookupcache=positive"   # AWS 권장 값 + 다른 노드가 만든 파일을 바로 본다
   command -v mount.nfs4 >/dev/null || { sudo apt-get update && sudo apt-get install -y nfs-common; }
   if ! mountpoint -q /data; then
     if [ -n "$(sudo ls -A /data 2>/dev/null)" ]; then

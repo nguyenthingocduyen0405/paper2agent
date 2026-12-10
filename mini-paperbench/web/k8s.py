@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -22,6 +23,10 @@ TEMPLATES = Path(__file__).resolve().parent.parent / "k8s" / "jobs"
 # Pod가 이 이유로 기다리면 저절로 풀리지 않는다. 실패로 본다.
 STUCK_REASONS = {"ErrImageNeverPull", "ErrImagePull", "ImagePullBackOff", "InvalidImageName",
                  "CreateContainerConfigError", "CreateContainerError"}
+# 레지스트리(ECR)에서 받을 때는 받기 오류가 잠깐 났다가 kubelet이 다시 받아 풀릴 수 있다(네트워크, 토큰 갱신,
+# 새 노드에서 몇 GB짜리 런타임 이미지를 처음 받을 때). 그래서 이 이유는 Pod가 생긴 지 이 시간이 지나도 그대로일 때만 실패로 본다.
+PULL_REASONS = {"ErrImagePull", "ImagePullBackOff"}
+PULL_GRACE_SEC = int(os.environ.get("PULL_GRACE_SEC", "600"))
 
 _apis = None
 
@@ -88,11 +93,24 @@ def job_state(name: str) -> tuple[str, str]:
         if c.status == "True" and c.type == "Failed":
             return "failed", c.message or c.reason or ""
     for pod in core.list_namespaced_pod(NAMESPACE, label_selector=f"job-name={name}").items:
-        for cs in pod.status.container_statuses or []:
-            waiting = cs.state.waiting if cs.state else None
-            if waiting and waiting.reason in STUCK_REASONS:
-                return "failed", f"{waiting.reason}: {waiting.message or ''}".strip()
+        stuck = pod_stuck(pod)
+        if stuck:
+            return "failed", stuck
     return "running", ""
+
+
+def pod_stuck(pod, now: datetime | None = None) -> str:
+    """Pod가 저절로 풀리지 않는 이유로 기다리고 있으면 그 설명, 아니면 ""."""
+    created = pod.metadata.creation_timestamp
+    age = ((now or datetime.now(timezone.utc)) - created).total_seconds() if created else PULL_GRACE_SEC
+    for cs in (pod.status.init_container_statuses or []) + (pod.status.container_statuses or []):
+        waiting = cs.state.waiting if cs.state else None
+        if not waiting or waiting.reason not in STUCK_REASONS:
+            continue
+        if IMAGE_REGISTRY and waiting.reason in PULL_REASONS and age < PULL_GRACE_SEC:
+            continue   # 레지스트리에서 다시 받는 중일 수 있다
+        return f"{waiting.reason}: {waiting.message or ''}".strip()
+    return ""
 
 
 def job_logs(name: str, tail: int = 40) -> str:

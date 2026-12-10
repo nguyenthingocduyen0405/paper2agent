@@ -98,8 +98,10 @@ scripts/eks_down.sh                                              # 다 지우기
 - 로드 밸런서: ALB는 HTTPS에 도메인과 ACM 인증서가 필요해서, Elastic IP를 붙일 수 있는 NLB(L4)를 쓴다. HTTPS는 노드마다 뜬
   Caddy가 EFS의 같은 인증서로 푼다. 공개 주소(`https://<IP>.sslip.io`)는 그대로다. 클라이언트 IP는 그대로 넘어간다(로그인 잠금).
 - 노드 디스크에 남는 것: Redis(AOF는 쓰기가 잦아 EFS에 두지 않는다)와 Hermes는 라벨 `paperagent/primary=true`(bootstrap.sh를 돌린 노드)에 묶인다.
-- 아직 한 곳에만 있는 것: k3s 서버(컨트롤 플레인), Redis, 오케스트레이터가 노드 1에 있다. 노드 2가 내려가면 서비스는 계속되고,
-  노드 1이 내려가면 웹 화면은 노드 2에서 열리지만 작업 진행은 멈춘다. 이것까지 없애려면 k3s 서버 2대 + 외부 datastore(RDS)와 ElastiCache가 필요하다.
+- 아직 한 곳에만 있는 것: k3s 서버(컨트롤 플레인), CoreDNS, Redis, 오케스트레이터가 노드 1에 있다. 노드 2가 내려가면 NLB health check가
+  20초 안에 빼고 Pod가 노드 1로 옮겨 가므로 서비스는 계속된다(그 사이 일부 요청은 실패할 수 있다). 노드 1이 내려가면 노드 2의 Caddy가
+  이름(web)을 찾지 못하므로 서비스가 멈춘다. 이것까지 없애려면 k3s 서버 3대(또는 2대 + 외부 datastore RDS), CoreDNS 2개, ElastiCache가 필요하다.
+  그래서 장애 시연은 노드 2를 멈춰서 한다.
 
 만들기(내 PC, Git Bash):
 

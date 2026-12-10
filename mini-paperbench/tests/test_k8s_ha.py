@@ -92,3 +92,24 @@ def test_render_job_with_registry_pulls_from_it(monkeypatch):
     assert c["image"] == f"{reg}/paperbench/runtime-formal:abc1234"
     mounts = {m["mountPath"]: m for m in c["volumeMounts"]}
     assert mounts["/app/data/agent_runs/r1"]["subPath"] == "agent_runs/r1"
+
+
+def _pod(reason: str, age_sec: float, now):
+    from datetime import timedelta
+    from types import SimpleNamespace as N
+    cs = N(state=N(waiting=N(reason=reason, message="x")))
+    return N(metadata=N(creation_timestamp=now - timedelta(seconds=age_sec)),
+             status=N(init_container_statuses=None, container_statuses=[cs]))
+
+
+def test_image_pull_errors_get_a_grace_period_only_with_a_registry(monkeypatch):
+    from datetime import datetime, timezone
+    now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(k8s, "PULL_GRACE_SEC", 600)
+    monkeypatch.setattr(k8s, "IMAGE_REGISTRY", "123456789012.dkr.ecr.us-east-1.amazonaws.com")
+    assert k8s.pod_stuck(_pod("ImagePullBackOff", 60, now), now) == ""            # 다시 받는 중일 수 있다
+    assert k8s.pod_stuck(_pod("ImagePullBackOff", 900, now), now).startswith("ImagePullBackOff")
+    assert k8s.pod_stuck(_pod("CreateContainerConfigError", 5, now), now)          # 기다려도 풀리지 않는다
+    monkeypatch.setattr(k8s, "IMAGE_REGISTRY", "")
+    assert k8s.pod_stuck(_pod("ErrImagePull", 5, now), now).startswith("ErrImagePull")
+    assert k8s.pod_stuck(_pod("ContainerCreating", 5000, now), now) == ""

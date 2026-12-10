@@ -13,6 +13,9 @@ spec:
   accessModes: [ReadWriteMany]
   persistentVolumeReclaimPolicy: Retain   # PVC를 지워도 데이터는 남는다
   storageClassName: ""
+  # Pod마다 NFS 마운트가 따로라서, 기본 설정이면 한 Pod가 '없음'으로 기억한 파일을 다른 Pod(Job)가 만들어도 최대 1분쯤 못 본다
+  # (오케스트레이터가 Job이 쓴 paper.md, rubric.json, result.json을 늦게 보거나 못 본다). '없음'은 기억하지 않게 한다.
+  mountOptions: [lookupcache=positive]
   csi:
     driver: efs.csi.aws.com
     volumeHandle: "__EFS_ID__:/data"
@@ -26,6 +29,9 @@ spec:
   accessModes: [ReadWriteMany]
   persistentVolumeReclaimPolicy: Retain
   storageClassName: ""
+  # Pod마다 NFS 마운트가 따로라서, 기본 설정이면 한 Pod가 '없음'으로 기억한 파일을 다른 Pod(Job)가 만들어도 최대 1분쯤 못 본다
+  # (오케스트레이터가 Job이 쓴 paper.md, rubric.json, result.json을 늦게 보거나 못 본다). '없음'은 기억하지 않게 한다.
+  mountOptions: [lookupcache=positive]
   csi:
     driver: efs.csi.aws.com
     volumeHandle: "__EFS_ID__:/caddy"
