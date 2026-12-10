@@ -75,9 +75,58 @@ scripts/eks_down.sh                                              # 다 지우기
 - Job 템플릿: 이미지 주소만 ECR로 바꾼 템플릿을 ConfigMap `job-templates`로 `/app/k8s/jobs`에 덮어 쓴다. 앱 코드는 바꾸지 않는다.
 - 외부 공개: `k8s/56-web-public.yaml`(Service type LoadBalancer). 시험 배포라 http만 연다.
 - 운영 비밀과 데이터는 넣지 않는다: RDS 대신 `/data`의 SQLite, S3 없음, claude-bridge와 Claude 토큰 없음. 그래서 확인은 LLM을 부르지 않는 작업(예제 논문 + 기존 제출물 + 모의 채점)으로 한다.
-- `/data`는 노드 디스크(hostPath)다. 노드 1대라 k3s와 같다. 운영으로 쓰려면 EBS CSI 드라이버의 PVC, 자기 도메인과 ACM 인증서(또는 지금처럼 Caddy와 고정 IP)가 필요하다.
+- `/data`는 노드 디스크다(시험 배포라 EFS를 붙이지 않았다). k3s 운영 구성은 아래 'AWS에서 노드 여러 대로 실행하기'처럼 EFS를 쓴다.
 - 확인 결과(2026-12-04): Kubernetes 1.37, 노드 1대(t3.large, Amazon Linux 2023). 모든 Pod가 ECR 이미지로 떴고, LoadBalancer 주소로 로그인해 합성 논문 예제(ClipSign-SGD, 기존 제출물, 모의 채점, 23개 항목)를 제출하자 27초 만에 완료됐다. orchestrator가 EKS에서 Job을 만들고 ECR 이미지로 실행하는 것도 확인했다.
 - Windows에서 실행할 때: `kubectl.exe`는 `/dev/stdin`을 읽지 못하고 Git Bash는 `/`로 시작하는 인자를 Windows 경로로 바꾼다. 스크립트가 둘 다 처리한다.
+
+## AWS에서 노드 여러 대로 실행하기 (EFS + ECR + Network Load Balancer)
+
+클라우드컴퓨팅 14장(EFS로 웹 서버 파일 공유)과 15장(Elastic Load Balancing)을 k3s에 적용한 구성이다.
+
+```
+인터넷 ─ Elastic IP ─ Network Load Balancer (TCP 80/443, 교차 영역 분산, 대상 그룹 health check)
+                         ├─ 노드 1, us-east-1a (k3s 서버): Caddy, 웹, judge 워커, Job, Redis, 오케스트레이터
+                         └─ 노드 2, us-east-1b (k3s 에이전트): Caddy, 웹, judge 워커, Job, claude-bridge
+공유: Amazon EFS(/data, Caddy 인증서) · Amazon ECR(이미지) · RDS(DB) · S3(보관, 백업)
+```
+
+- 저장소: 모든 Pod가 PVC `paperagent-data`를 쓴다. `.env`에 `EFS_ID`가 있으면 EFS CSI driver가 EFS를 마운트하고
+  (`k8s/15-storage-efs.yaml`), 없으면 bootstrap.sh를 돌린 노드의 디스크를 쓰고 그 노드에 묶는다(`k8s/15-storage-local.yaml`, 학교 서버).
+- 이미지: `.env`에 `IMAGE_REGISTRY`가 있으면 bootstrap.sh가 ECR에 올리고 모든 Pod와 Job이 거기서 받는다. 노드의 kubelet은
+  `scripts/ecr_credential_provider.sh`가 설치한 ecr-credential-provider로 노드의 IAM 역할(LabRole)을 써서 로그인한다(토큰을 파일에 두지 않는다).
+  노드가 2대 이상인데 `IMAGE_REGISTRY`가 없으면 bootstrap.sh가 멈춘다.
+- 로드 밸런서: ALB는 HTTPS에 도메인과 ACM 인증서가 필요해서, Elastic IP를 붙일 수 있는 NLB(L4)를 쓴다. HTTPS는 노드마다 뜬
+  Caddy가 EFS의 같은 인증서로 푼다. 공개 주소(`https://<IP>.sslip.io`)는 그대로다. 클라이언트 IP는 그대로 넘어간다(로그인 잠금).
+- 노드 디스크에 남는 것: Redis(AOF는 쓰기가 잦아 EFS에 두지 않는다)와 Hermes는 라벨 `paperagent/primary=true`(bootstrap.sh를 돌린 노드)에 묶인다.
+- 아직 한 곳에만 있는 것: k3s 서버(컨트롤 플레인), Redis, 오케스트레이터가 노드 1에 있다. 노드 2가 내려가면 서비스는 계속되고,
+  노드 1이 내려가면 웹 화면은 노드 2에서 열리지만 작업 진행은 멈춘다. 이것까지 없애려면 k3s 서버 2대 + 외부 datastore(RDS)와 ElastiCache가 필요하다.
+
+만들기(내 PC, Git Bash):
+
+```bash
+scripts/aws_ha.sh ecr       # ECR 저장소 → IMAGE_REGISTRY=... 를 .env에
+scripts/aws_ha.sh efs       # EFS, 보안 그룹 paperagent-efs, AZ마다 탑재 대상 → EFS_ID=... 를 .env에
+# (노드 1에 이미 데이터가 있으면 아래 'EFS로 옮기기')
+scripts/aws_ha.sh node      # us-east-1b에 노드 2를 만들어 클러스터에 붙인다
+# 노드 1에서: scripts/bootstrap.sh
+scripts/aws_ha.sh nlb       # NLB를 만들고 노드 1의 Elastic IP를 NLB로 옮긴다(2~3분 끊김, 노드 1의 SSH 주소가 바뀐다)
+scripts/aws_ha.sh status    # 노드, EFS, 대상 그룹 상태
+```
+
+EFS로 옮기기(노드 디스크의 /data가 이미 있을 때, 노드 1에서 한 번):
+
+```bash
+K="sudo k3s kubectl -n paperbench"
+$K get jobs                                    # 돌고 있는 Job이 없는지 확인
+$K scale deploy/web deploy/orchestrator deploy/judge-worker deploy/caddy --replicas=0
+EFS=<EFS_ID>.efs.us-east-1.amazonaws.com; OPTS=nfsvers=4.1,rsize=1048576,wsize=1048576,hard,timeo=600,retrans=2,noresvport
+sudo apt-get install -y nfs-common && sudo mkdir -p /mnt/paperagent-efs
+sudo mount -t nfs4 -o $OPTS $EFS:/ /mnt/paperagent-efs && sudo mkdir -p /mnt/paperagent-efs/data /mnt/paperagent-efs/caddy
+sudo rsync -aHAX /data/ /mnt/paperagent-efs/data/ && sudo rsync -aHAX /var/lib/paperagent/caddy/ /mnt/paperagent-efs/caddy/
+sudo umount /mnt/paperagent-efs && sudo mv /data /data.local-$(date +%Y%m%d)   # 되돌릴 때를 위해 남겨 둔다
+$K delete pvc paperagent-data paperagent-caddy --ignore-not-found; sudo k3s kubectl delete pv paperagent-data paperagent-caddy --ignore-not-found
+scripts/bootstrap.sh                           # /data를 EFS로 마운트하고 PV를 EFS로 만든 뒤 모두 다시 띄운다
+```
 
 ## 구조
 
@@ -86,11 +135,12 @@ scripts/eks_down.sh                                              # 다 지우기
 | Namespace `paperbench` | 모든 것이 여기에 있다 |
 | ConfigMap `llm-config` | 모델 이름, 주소, 제한값, MOCK 설정 |
 | Secret `llm-keys` | API 키. 파일로 커밋하지 않는다 |
-| Deployment+Service `redis` | 큐와 결과 저장소. AOF로 노드의 /var/lib/paperagent/redis에 1초마다 기록한다 |
+| PV+PVC `paperagent-data`, `paperagent-caddy` | 데이터와 Caddy 인증서. EFS(AWS) 또는 노드 디스크(`k8s/15-storage-*.yaml`) |
+| Deployment+Service `redis` | 큐와 결과 저장소. AOF로 노드 1(라벨 `paperagent/primary=true`)의 /var/lib/paperagent/redis에 1초마다 기록한다 |
 | Deployment `judge-worker` | 워커. `RUN_ID`로 처리할 run을 정한다 |
 | Job `task-generator`, `analyze`, `agent-run` | `k8s/jobs/`의 템플릿. `k8s_run.sh`가 채워서 실행한다 |
 
-- 데이터는 노드의 `/data`(hostPath)에 있다. 노드가 1개라서 이렇게 해도 된다.
+- 데이터는 PVC `paperagent-data`에 있다. AWS는 EFS라서 어느 노드의 Pod든 같은 데이터를 보고, 학교 서버는 노드 디스크의 `/data`다.
 - 장애 복구는 로컬과 같다. Pod가 지워지면 그 Pod가 처리하던 작업은 `CLAIM_IDLE_SEC`(120초) 뒤 다른 워커가 가져간다.
 - Redis Pod나 EC2가 다시 떠도 AOF에서 큐와 결과를 되살린다. 큐를 비우려면 Redis Pod를 내리고 /var/lib/paperagent/redis를 지운다.
 

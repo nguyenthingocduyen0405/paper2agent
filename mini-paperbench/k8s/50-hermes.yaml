@@ -27,6 +27,7 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
+      nodeSelector: {paperagent/primary: "true"}   # 대화 기록이 노드 디스크(hostPath)에 있으므로 그 노드에만 뜬다
       initContainers:
         # 설정은 매번 ConfigMap의 것으로 덮어쓴다(Hermes가 실행 중 바꾼 값이 남지 않게)
         - name: config

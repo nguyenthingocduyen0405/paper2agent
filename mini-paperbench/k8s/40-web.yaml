@@ -60,15 +60,20 @@ spec:
       labels: {app: web}
     spec:
       serviceAccountName: web
+      # 노드마다 나눠 띄운다: 한 노드가 내려가도 다른 노드의 웹이 받는다(노드가 하나면 그 노드에 모두 뜬다)
+      topologySpreadConstraints:
+        - {maxSkew: 1, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: ScheduleAnyway, labelSelector: {matchLabels: {app: web}}}
       containers:
         - name: web
           image: paperbench/web:__TAG__
-          imagePullPolicy: Never   # 이미지는 bootstrap.sh가 k3s에 직접 넣는다
+          imagePullPolicy: Never   # 레지스트리(.env의 IMAGE_REGISTRY)를 쓰면 bootstrap.sh가 IfNotPresent로 바꾼다
           ports:
             - containerPort: 8000
           env:
             - name: IMAGE_TAG          # 웹이 만드는 Job도 같은 태그의 이미지를 쓴다
               value: "__TAG__"
+            - name: IMAGE_REGISTRY     # 비면 노드에 직접 넣은 이미지, 있으면 이 레지스트리(ECR)의 이미지로 Job을 만든다
+              value: "__IMAGE_REGISTRY__"
             - name: RUN_ORCHESTRATOR   # 작업 진행 루프는 별도 orchestrator Deployment에서 단독 실행
               value: "0"
             - name: SCRYPT_CONCURRENCY # 2 replicas x 2 = 전체 4개 scrypt 동시 허용(100명 동시 로그인 시 메모리 보호)
@@ -117,15 +122,13 @@ spec:
             periodSeconds: 5
           volumeMounts:
             - {name: data, mountPath: /app/data}
-            - {name: results, mountPath: /app/results}
+            - {name: data, mountPath: /app/results, subPath: results}
           resources:
             requests: {cpu: 200m, memory: 256Mi}
             limits: {memory: 768Mi}
       volumes:
         - name: data
-          hostPath: {path: /data, type: DirectoryOrCreate}
-        - name: results
-          hostPath: {path: /data/results, type: DirectoryOrCreate}
+          persistentVolumeClaim: {claimName: paperagent-data}   # k8s/15-storage-*.yaml
 ---
 apiVersion: v1
 kind: Service

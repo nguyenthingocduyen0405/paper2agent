@@ -1,0 +1,55 @@
+# 저장소(Amazon EFS): 모든 노드가 같은 파일 시스템을 마운트한다. .env에 EFS_ID가 있을 때 bootstrap.sh가 적용한다(AWS).
+# - paperagent-data: 논문·제출물·결과. EFS의 /data 폴더. 웹, 오케스트레이터, judge 워커, 모든 Job이 같은 볼륨을 쓴다.
+# - paperagent-caddy: Caddy 인증서. EFS의 /caddy 폴더. Caddy 여러 개가 같은 인증서를 쓰고 갱신도 나눠 맡는다.
+# Pod가 어느 노드에 떠도 같은 데이터를 보므로 웹, 워커, Job을 노드 여러 대에 나눠 돌릴 수 있다(로드 밸런서 뒤에 여러 노드).
+# 마운트는 EFS CSI driver(k8s/addons/efs-csi-driver-*.yaml)가 TLS로 한다. 보안 그룹 paperagent-efs가 NFS(2049)를 노드에만 연다.
+# 백업과 운영 스크립트를 위해 bootstrap.sh를 돌린 노드에도 EFS의 /data를 호스트의 /data로 마운트한다(/etc/fstab).
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: paperagent-data
+spec:
+  capacity: {storage: 50Gi}   # EFS는 크기 제한이 없다. Kubernetes가 요구하는 값일 뿐이다
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain   # PVC를 지워도 데이터는 남는다
+  storageClassName: ""
+  csi:
+    driver: efs.csi.aws.com
+    volumeHandle: "__EFS_ID__:/data"
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: paperagent-caddy
+spec:
+  capacity: {storage: 1Gi}
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  csi:
+    driver: efs.csi.aws.com
+    volumeHandle: "__EFS_ID__:/caddy"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: paperagent-data
+  namespace: paperbench
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ""        # 기본 StorageClass(local-path)로 새 볼륨을 만들지 않고 위의 PV에 묶는다
+  volumeName: paperagent-data
+  resources:
+    requests: {storage: 50Gi}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: paperagent-caddy
+  namespace: paperbench
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ""
+  volumeName: paperagent-caddy
+  resources:
+    requests: {storage: 1Gi}

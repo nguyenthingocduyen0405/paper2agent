@@ -1,6 +1,8 @@
 # 큐와 결과 저장소. AOF로 노드 디스크(/var/lib/paperagent/redis)에 1초마다 기록한다.
 # Pod나 EC2가 다시 떠도 대기 중인 채점 작업, 결과, consumer group이 남아 이어서 진행한다.
 # 논문·코드가 있는 /data와 따로 둔다(/data를 마운트하는 다른 Pod가 AOF 파일을 건드리지 못하게).
+# AOF는 쓰기가 잦아 네트워크 파일 시스템(EFS)에 두지 않는다. 그래서 노드 디스크를 쓰고, bootstrap.sh를 돌린
+# 노드(라벨 paperagent/primary=true)에 묶는다. 다른 노드로 옮겨 가면 AOF가 없는 빈 Redis로 뜨기 때문이다.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -15,6 +17,7 @@ spec:
     metadata:
       labels: {app: redis}
     spec:
+      nodeSelector: {paperagent/primary: "true"}
       containers:
         - name: redis
           image: redis:7.4.1-alpine

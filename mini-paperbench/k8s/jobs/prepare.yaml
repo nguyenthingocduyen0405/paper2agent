@@ -27,4 +27,4 @@ spec:
             - {name: data, mountPath: /app/data}
       volumes:
         - name: data
-          hostPath: {path: /data, type: DirectoryOrCreate}
+          persistentVolumeClaim: {claimName: paperagent-data}   # k8s/15-storage-*.yaml

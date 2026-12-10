@@ -16,6 +16,10 @@ cd "$(dirname "$0")/.."
 
 TAG=$(git rev-parse --short HEAD)
 K="sudo k3s kubectl -n paperbench"
+# 레지스트리(.env의 IMAGE_REGISTRY, 노드가 여러 대일 때)를 쓰면 Job 이미지도 거기서 받는다(web/k8s.py와 같은 규칙)
+REG=$(grep -E '^IMAGE_REGISTRY=' .env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\r"' || true)
+REG_SED=()
+[ -n "$REG" ] && REG_SED=(-e "s|image: paperbench/|image: $REG/paperbench/|" -e "s|imagePullPolicy: Never|imagePullPolicy: IfNotPresent|")
 
 # Job 이름: 쿠버네티스 이름 규칙(소문자, '-', 63자 이하)에 맞춘다
 job_name() { echo "$1-$2" | tr '[:upper:]_' '[:lower:]-' | cut -c1-63; }
@@ -26,7 +30,7 @@ to_json_array() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))'
 run_job() {  # run_job <템플릿> <Job 이름> <인자...>
   local tpl=$1 name=$2; shift 2
   $K delete job "$name" --ignore-not-found >/dev/null
-  sed -e "s/__NAME__/$name/" -e "s/__TAG__/$TAG/" -e "s|__ARGS__|$(to_json_array "$@")|" "k8s/jobs/$tpl.yaml" | $K apply -f -
+  sed -e "s/__NAME__/$name/" -e "s/__TAG__/$TAG/" -e "s|__ARGS__|$(to_json_array "$@")|" "${REG_SED[@]}" "k8s/jobs/$tpl.yaml" | $K apply -f -
   $K wait --for=condition=complete "job/$name" --timeout=3600s
   $K logs "job/$name" | tail -40
 }

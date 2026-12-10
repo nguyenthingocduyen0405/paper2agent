@@ -122,8 +122,12 @@ rm -rf "$JOBS"
 step "6/8 manifests"
 render() {
   sed -e "s|image: paperbench/|image: $REG/paperbench/|" -e "s|imagePullPolicy: Never|imagePullPolicy: IfNotPresent|" \
-      -e "s/__TAG__/$TAG/g" -e "s/__S3_BUCKET__//g" -e "s|__PUBLIC_URL__|${PUBLIC_URL:-}|g" -e "s/__GPU_RUN__/0/g" "$1"
+      -e "s/__TAG__/$TAG/g" -e "s/__S3_BUCKET__//g" -e "s|__PUBLIC_URL__|${PUBLIC_URL:-}|g" -e "s/__GPU_RUN__/0/g" \
+      -e "s|__IMAGE_REGISTRY__|$REG|g" "$1"
 }
+# 저장소: 노드 디스크의 /data(k8s/15-storage-local.yaml). 노드가 1대라서 그 노드에 primary 라벨을 달아 데이터와 Redis를 둔다
+k label nodes --all paperagent/primary=true --overwrite >/dev/null
+k apply -f - < k8s/15-storage-local.yaml
 for f in k8s/10-configmap.yaml k8s/20-redis.yaml k8s/30-judge-worker.yaml k8s/40-web.yaml k8s/41-orchestrator.yaml \
          k8s/45-network.yaml k8s/46-cpu-run-network.yaml k8s/56-web-public.yaml; do
   render "$f" | k apply -f -

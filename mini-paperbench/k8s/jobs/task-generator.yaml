@@ -25,9 +25,7 @@ spec:
             - secretRef: {name: llm-keys}
           volumeMounts:
             - {name: data, mountPath: /app/data}
-            - {name: results, mountPath: /app/results}
+            - {name: data, mountPath: /app/results, subPath: results}
       volumes:
         - name: data
-          hostPath: {path: /data, type: DirectoryOrCreate}
-        - name: results
-          hostPath: {path: /data/results, type: DirectoryOrCreate}
+          persistentVolumeClaim: {claimName: paperagent-data}   # k8s/15-storage-*.yaml

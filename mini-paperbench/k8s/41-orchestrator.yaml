@@ -24,6 +24,8 @@ spec:
           env:
             - name: IMAGE_TAG
               value: "__TAG__"
+            - name: IMAGE_REGISTRY     # Job 이미지 주소(k8s/40-web.yaml과 같다)
+              value: "__IMAGE_REGISTRY__"
             - name: DB_POOL_SIZE
               value: "3"
             - name: DB_MAX_OVERFLOW
@@ -70,12 +72,10 @@ spec:
             failureThreshold: 3
           volumeMounts:
             - {name: data, mountPath: /app/data}
-            - {name: results, mountPath: /app/results}
+            - {name: data, mountPath: /app/results, subPath: results}
           resources:
             requests: {cpu: 100m, memory: 192Mi}
             limits: {memory: 512Mi}
       volumes:
         - name: data
-          hostPath: {path: /data, type: DirectoryOrCreate}
-        - name: results
-          hostPath: {path: /data/results, type: DirectoryOrCreate}
+          persistentVolumeClaim: {claimName: paperagent-data}   # k8s/15-storage-*.yaml

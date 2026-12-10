@@ -41,4 +41,4 @@ spec:
             - {name: data, mountPath: /app/data/agent_runs/__RUN_ID__, subPath: agent_runs/__RUN_ID__}
       volumes:
         - name: data
-          hostPath: {path: /data, type: DirectoryOrCreate}
+          persistentVolumeClaim: {claimName: paperagent-data}   # k8s/15-storage-*.yaml

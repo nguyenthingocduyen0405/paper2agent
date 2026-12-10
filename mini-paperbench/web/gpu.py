@@ -223,7 +223,7 @@ def _quota_housekeeping(job: dict, busy: dict) -> bool:
 
 
 def _prepare_cpu_dir(job: dict) -> None:
-    """비루트(UID 1000) 격리 CPU 컨테이너가 hostPath의 gpu/ 디렉터리에 결과를 쓸 수 있게 권한을 맞춘다."""
+    """비루트(UID 1000) 격리 CPU 컨테이너가 데이터 볼륨(PVC paperagent-data)의 gpu/ 디렉터리에 결과를 쓸 수 있게 권한을 맞춘다."""
     gd = gpu_dir(job)
     gd.mkdir(parents=True, exist_ok=True)
     for stale in ("cancel", "result.json"):

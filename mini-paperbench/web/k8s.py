@@ -15,6 +15,9 @@ from kubernetes.client.exceptions import ApiException
 
 NAMESPACE = os.environ.get("NAMESPACE", "paperbench")
 IMAGE_TAG = os.environ.get("IMAGE_TAG", "latest")
+# 비어 있으면 노드에 직접 넣은 이미지(imagePullPolicy: Never). 있으면(예: <계정>.dkr.ecr.us-east-1.amazonaws.com)
+# Job의 paperbench/* 이미지를 그 레지스트리에서 받는다. 노드가 여러 대일 때 Job이 어느 노드에 떠도 이미지가 있게 한다.
+IMAGE_REGISTRY = os.environ.get("IMAGE_REGISTRY", "").strip().rstrip("/")
 TEMPLATES = Path(__file__).resolve().parent.parent / "k8s" / "jobs"
 # Pod가 이 이유로 기다리면 저절로 풀리지 않는다. 실패로 본다.
 STUCK_REASONS = {"ErrImageNeverPull", "ErrImagePull", "ImagePullBackOff", "InvalidImageName",
@@ -35,17 +38,36 @@ def job_name(prefix: str, run: str) -> str:
     return f"{prefix}-{run}".lower().replace("_", "-")[:63]
 
 
-def create_job(template: str, name: str, args: list[str], *, image: str | None = None, run_id: str | None = None) -> None:
-    text = (TEMPLATES / f"{template}.yaml").read_text()
+def use_registry(manifest: dict, registry: str | None = None) -> dict:
+    """registry(기본 IMAGE_REGISTRY)가 있으면 Job의 paperbench/* 이미지를 그 레지스트리 주소로 바꾸고 받아 오게(IfNotPresent) 한다."""
+    registry = IMAGE_REGISTRY if registry is None else registry
+    if not registry:
+        return manifest
+    pod = manifest["spec"]["template"]["spec"]
+    for c in pod.get("initContainers", []) + pod.get("containers", []):
+        if str(c.get("image", "")).startswith("paperbench/"):
+            c["image"] = f"{registry}/{c['image']}"
+            c["imagePullPolicy"] = "IfNotPresent"
+    return manifest
+
+
+def render_job(template: str, name: str, args: list[str], *, image: str | None = None,
+               run_id: str | None = None) -> dict:
+    text = (TEMPLATES / f"{template}.yaml").read_text(encoding="utf-8")
     text = (text.replace("__NAME__", name).replace("__TAG__", IMAGE_TAG)
             .replace("__ARGS__", json.dumps(args, ensure_ascii=False)))
     if image is not None:
         text = text.replace("__IMAGE__", image)
     if run_id is not None:
         text = text.replace("__RUN_ID__", run_id)
+    return use_registry(yaml.safe_load(text))
+
+
+def create_job(template: str, name: str, args: list[str], *, image: str | None = None, run_id: str | None = None) -> None:
+    manifest = render_job(template, name, args, image=image, run_id=run_id)
     batch, _, _ = _api()
     try:
-        batch.create_namespaced_job(NAMESPACE, yaml.safe_load(text))
+        batch.create_namespaced_job(NAMESPACE, manifest)
     except ApiException as e:
         if e.status != 409:  # 이미 있으면 그대로 쓴다(같은 단계를 다시 불러도 안전하다)
             raise
