@@ -197,3 +197,52 @@ def assign_workers(run: str, mock: bool) -> None:
         except ApiException as e:
             if e.status != 409 or attempt == 2:  # 409: 그사이 누가 바꿨다. 다시 읽고 시도한다
                 raise
+
+
+def worker_pods() -> list[dict]:
+    """judge 워커 Pod 목록(자동 확장 화면용): 이름, 노드, 상태, 준비 여부, 만든 시각."""
+    _, core, _ = _api()
+    out = []
+    for p in core.list_namespaced_pod(NAMESPACE, label_selector="app=judge-worker").items:
+        cs = p.status.container_statuses or []
+        waiting = next((c.state.waiting.reason for c in cs if c.state and c.state.waiting), None)
+        out.append({"name": p.metadata.name, "node": p.spec.node_name or "", "phase": p.status.phase,
+                    "reason": waiting, "ready": bool(cs) and all(c.ready for c in cs),
+                    "terminating": p.metadata.deletion_timestamp is not None,
+                    "created": p.metadata.creation_timestamp.timestamp() if p.metadata.creation_timestamp else None})
+    return sorted(out, key=lambda x: x["created"] or 0)
+
+
+def keda_scaling() -> dict:
+    """KEDA ScaledObject(judge-worker)와 그 HPA의 상태. 꺼져 있거나 KEDA가 없으면 enabled=False.
+    권한: k8s/40-web.yaml의 Role에 scaledobjects, horizontalpodautoscalers get이 있어야 한다."""
+    _api()
+    try:
+        so = client.CustomObjectsApi().get_namespaced_custom_object(
+            "keda.sh", "v1alpha1", NAMESPACE, "scaledobjects", "judge-worker")
+    except ApiException as e:
+        if e.status in (403, 404):
+            return {"enabled": False, "reason": "권한 없음" if e.status == 403 else ""}
+        raise
+    spec = so.get("spec", {})
+    trig = next(iter(spec.get("triggers") or []), {}).get("metadata", {})
+    out = {"enabled": True, "min": spec.get("minReplicaCount"), "max": spec.get("maxReplicaCount"),
+           "target": _num(trig.get("targetValue")), "fallback": (spec.get("fallback") or {}).get("replicas"),
+           "ready": next((c.get("status") == "True" for c in so.get("status", {}).get("conditions", [])
+                          if c.get("type") == "Ready"), None),
+           "desired": None, "current": None}
+    hpa_name = so.get("status", {}).get("hpaName") or "keda-hpa-judge-worker"
+    try:
+        hpa = client.AutoscalingV2Api().read_namespaced_horizontal_pod_autoscaler(hpa_name, NAMESPACE)
+        out["desired"], out["current"] = hpa.status.desired_replicas, hpa.status.current_replicas
+    except ApiException as e:
+        if e.status not in (403, 404):
+            raise
+    return out
+
+
+def _num(v) -> float | None:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None

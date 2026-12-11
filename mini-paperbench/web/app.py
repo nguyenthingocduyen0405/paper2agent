@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.exc import DBAPIError, OperationalError, TimeoutError as SQLAlchemyTimeoutError
 
-from web import admin, auth, blob, db, gpu, orchestrator, preflight, records, runtime_profiles, shares, stats, store, usage_limit, views
+from web import admin, auth, blob, db, gpu, k8s, orchestrator, preflight, records, runtime_profiles, shares, stats, store, usage_limit, views
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("web")
@@ -1166,6 +1166,31 @@ def admin_jobs(request: Request, status: str = "", owner: str = ""):
         "users": users, "owners": {u["id"]: u["username"] for u in users},
         "next_url": f"/admin/jobs?status={status}&owner={owner_id or ''}",
         "running": any(j["status"] == "running" for j in jobs)})
+
+
+@app.get("/admin/scaling", response_class=HTMLResponse)
+def admin_scaling(request: Request):
+    _require_admin(request)
+    return _render(request, "admin_scaling.html", {"at": time.time()})
+
+
+@app.get("/api/queue/scaling")
+def queue_scaling_api(request: Request) -> dict:
+    """자동 확장 화면이 3초마다 읽는 값: 남은 일, 워커 수, KEDA·HPA 상태, 워커 Pod. 칸마다 따로 실패할 수 있다."""
+    _require_admin(request)
+    out: dict = {"at": time.time()}
+    r = _cache_redis()
+    try:
+        from judge.backlog import backlog
+        out["queue"] = backlog(r) if r is not None else {"error": "REDIS_URL이 없습니다"}
+    except Exception as e:
+        out["queue"] = {"error": str(e)[:200]}
+    for key, fn in (("workers", k8s.worker_replicas), ("pods", k8s.worker_pods), ("keda", k8s.keda_scaling)):
+        try:
+            out[key] = fn()
+        except Exception as e:  # 쿠버네티스 밖(로컬 시험)이거나 권한이 없다
+            out[key] = {"error": str(e)[:200]}
+    return out
 
 
 @app.get("/admin/servers", response_class=HTMLResponse)

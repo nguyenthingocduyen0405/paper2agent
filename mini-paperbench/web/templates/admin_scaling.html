@@ -1,0 +1,274 @@
+{% extends "base.html" %}
+{% import "_admin.html" as m with context %}
+{% block title %}자동 확장 - PaperAgent{% endblock %}
+{% block content %}
+{{ m.head("자동 확장", "남은 채점 일과 judge 워커 수를 3초마다 그립니다. 일이 쌓이면 워커가 늘고, 비면 줄어드는지 봅니다.", at) }}
+
+<div id="sc-keda-off" class="alert warn small" hidden>
+  KEDA가 꺼져 있습니다. 지금 워커 수는 고정입니다. 켜려면 서버에서 <code>scripts/keda.sh on</code> 을 실행하세요.
+  <span id="sc-keda-reason" class="muted"></span>
+</div>
+<div id="sc-error" class="alert bad small" hidden></div>
+
+<div class="stats four">
+  <div class="stat"><div class="muted small">남은 일</div><div class="num" id="sc-backlog">-</div>
+    <div class="small muted" id="sc-backlog-sub">채점을 기다리거나 하는 중인 항목</div></div>
+  <div class="stat"><div class="muted small">judge 워커 (준비됨 / 원하는 수)</div><div class="num"><span id="sc-ready">-</span><span class="of"> / <span id="sc-want">-</span></span></div>
+    <div class="small muted" id="sc-pods-sub">-</div></div>
+  <div class="stat"><div class="muted small">KEDA 목표</div><div class="num" id="sc-desired">-</div>
+    <div class="small muted" id="sc-keda-sub">-</div></div>
+  <div class="stat"><div class="muted small">Claude 한도</div><div class="num sm" id="sc-limit">-</div>
+    <div class="small muted" id="sc-limit-sub">한도에 걸리면 워커가 기다립니다</div></div>
+</div>
+
+<div class="card">
+  <div class="cardhead"><h2>남은 일</h2><span class="small muted" id="sc-span">기록 0분</span></div>
+  <div class="sc-chart" id="sc-chart-backlog"></div>
+  <div class="cardhead" style="margin-top:12px"><h2>워커 수</h2>
+    <span class="small sc-legend"><span class="sc-key sc-key-ready"></span>준비된 워커 <span class="sc-key sc-key-desired"></span>KEDA가 원하는 수</span></div>
+  <div class="sc-chart" id="sc-chart-workers"></div>
+  <p class="small muted">위아래 그래프는 같은 시간축입니다. 이 페이지를 연 뒤부터 기록합니다(최근 15분). 새로 고치면 기록이 지워집니다.</p>
+  <details><summary class="small">표로 보기</summary>
+    <table class="list"><thead><tr><th>시각</th><th>남은 일</th><th>준비된 워커</th><th>KEDA가 원하는 수</th></tr></thead><tbody id="sc-table"></tbody></table>
+  </details>
+</div>
+
+<div class="cols">
+  <div class="col-main">
+    <div class="card flush">
+      <div class="cardhead pad"><h2>워커 Pod</h2><span class="small muted" id="sc-pod-count"></span></div>
+      <table class="list">
+        <thead><tr><th>Pod</th><th>상태</th><th class="hide-sm">노드</th><th class="hide-sm">나이</th></tr></thead>
+        <tbody id="sc-pods"><tr><td colspan="4" class="small muted">읽는 중…</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="col-side">
+    <div class="card">
+      <div class="cardhead"><h2>run별 남은 일</h2></div>
+      <div id="sc-runs" class="small muted">읽는 중…</div>
+    </div>
+    <div class="card">
+      <div class="cardhead"><h2>이렇게 움직입니다</h2></div>
+      <ol class="small">
+        <li>KEDA가 10초마다 <code>/api/queue/backlog</code> 의 남은 일을 읽습니다.</li>
+        <li>워커 수 = 남은 일 ÷ 워커 하나가 맡을 수(<span id="sc-target">-</span>), 올림. 최소 <span id="sc-min">-</span>, 최대 <span id="sc-max">-</span>.</li>
+        <li>늘릴 때는 15초마다 최대 4개씩 빨리 늘립니다.</li>
+        <li>줄일 때는 2분 동안 일이 적어야 1분에 2개씩 천천히 줄입니다.</li>
+        <li>값을 못 읽으면 워커 6개로 고정합니다(안전 모드).</li>
+      </ol>
+    </div>
+  </div>
+</div>
+
+<style>
+  .sc-chart { position: relative; height: 180px; }
+  .sc-chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
+  .sc-chart .grid line { stroke: var(--line); stroke-width: 1; }
+  .sc-chart .axis text { fill: var(--muted); font-size: 11px; }
+  .sc-chart .empty { fill: var(--muted); font-size: 13px; }
+  .sc-tip { position: absolute; pointer-events: none; background: var(--card); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 8px; font-size: 12px; color: var(--text); box-shadow: 0 2px 8px rgba(0,0,0,.08);
+    white-space: nowrap; transform: translate(-50%, -110%); }
+  .sc-legend { color: var(--text); display: inline-flex; gap: 6px; align-items: center; }
+  .sc-key { display: inline-block; width: 16px; height: 0; border-top: 2px solid var(--accent); margin-left: 8px; }
+  .sc-key-desired { border-top: 2px dashed var(--muted); }
+  .sc-bar { display: grid; grid-template-columns: minmax(0, 1.3fr) 2fr auto; gap: 8px; align-items: center; margin: 6px 0; color: var(--text); }
+  .sc-bar code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sc-bar .track { height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; }
+  .sc-bar .fill { height: 100%; background: var(--accent); border-radius: 0 4px 4px 0; }
+</style>
+
+<script>
+(function () {
+  const POLL_MS = 3000, KEEP_MS = 15 * 60 * 1000;
+  const hist = [];          // {t, backlog, ready, desired}
+  let lastKeda = null, hoverT = null;
+  const $ = (id) => document.getElementById(id);
+  const NS = "http://www.w3.org/2000/svg";
+  const fmtClock = (t) => new Date(t).toLocaleTimeString("ko-KR", {hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false});
+  const fmtAge = (sec) => sec < 60 ? Math.round(sec) + "초" : sec < 3600 ? Math.round(sec / 60) + "분" : (sec / 3600).toFixed(1) + "시간";
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+
+  function el(tag, attrs, parent) {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  // 눈금 4칸이 모두 정수가 되게 위쪽 끝을 고른다 (4, 8, 20, 40, 80, 200 …)
+  function niceMax(v) {
+    const raw = Math.max(1, Math.ceil(v / 4));
+    const p = Math.pow(10, Math.floor(Math.log10(raw)));
+    for (const m of [1, 2, 5, 10]) if (m * p >= raw) return m * p * 4;
+    return 40 * p;
+  }
+
+  // 그래프 하나. series: [{key, color, dash, step, area}]
+  function draw(boxId, series, fixedMax) {
+    const box = $(boxId);
+    const W = box.clientWidth || 600, H = box.clientHeight || 180;
+    const L = 36, R = 8, T = 8, B = 22, pw = W - L - R, ph = H - T - B;
+    box.innerHTML = "";
+    const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, role: "img"}, box);
+    const now = hist.length ? hist[hist.length - 1].t : Date.now();
+    const t0 = Math.max(hist.length ? hist[0].t : now, now - KEEP_MS);
+    const span = Math.max(now - t0, 60 * 1000);
+    const x = (t) => L + (t - (now - span)) / span * pw;
+    let vmax = fixedMax || 0;
+    for (const h of hist) for (const s of series) if (h[s.key] != null) vmax = Math.max(vmax, h[s.key]);
+    vmax = niceMax(vmax);
+    const y = (v) => T + ph - v / vmax * ph;
+
+    const g = el("g", {class: "grid"}, svg), ax = el("g", {class: "axis"}, svg);
+    for (let i = 0; i <= 4; i++) {
+      const v = vmax * i / 4;
+      el("line", {x1: L, x2: W - R, y1: y(v), y2: y(v)}, g);
+      el("text", {x: L - 6, y: y(v) + 4, "text-anchor": "end"}, ax).textContent = Number.isInteger(v) ? v : v.toFixed(1);
+    }
+    for (let i = 0; i <= 3; i++) {
+      const t = now - span + span * i / 3;
+      el("text", {x: x(t), y: H - 4, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle"}, ax).textContent = fmtClock(t);
+    }
+    if (hist.length < 2) {
+      el("text", {class: "empty", x: L + pw / 2, y: T + ph / 2, "text-anchor": "middle"}, svg).textContent = "값을 모으는 중입니다…";
+      return;
+    }
+    for (const s of series) {
+      let d = "", started = false, prev = null;
+      for (const h of hist) {
+        const v = h[s.key];
+        if (v == null) { started = false; continue; }
+        const px = x(h.t), py = y(v);
+        if (!started) { d += `M${px},${py}`; started = true; }
+        else if (s.step) d += `H${px}V${py}`;
+        else d += `L${px},${py}`;
+        prev = [px, py];
+      }
+      if (!d) continue;
+      if (s.area) {
+        const first = hist.find((h) => h[s.key] != null);
+        el("path", {d: d + `V${y(0)}H${x(first.t)}Z`, fill: s.color, "fill-opacity": 0.12, stroke: "none"}, svg);
+      }
+      el("path", {d, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-dasharray": s.dash || "", "stroke-linejoin": "round"}, svg);
+      if (prev) el("circle", {cx: prev[0], cy: prev[1], r: 4, fill: s.color, stroke: "var(--card)", "stroke-width": 2}, svg);
+    }
+    // 마우스를 올리면 두 그래프에 같은 시각의 세로선과 값을 보여 준다
+    if (hoverT != null) {
+      const h = nearest(hoverT);
+      if (h) {
+        const hx = x(h.t);
+        el("line", {x1: hx, x2: hx, y1: T, y2: T + ph, stroke: "var(--muted)", "stroke-width": 1}, svg);
+        for (const s of series) if (h[s.key] != null) el("circle", {cx: hx, cy: y(h[s.key]), r: 4, fill: s.color, stroke: "var(--card)", "stroke-width": 2}, svg);
+        const tip = document.createElement("div");
+        tip.className = "sc-tip";
+        tip.style.left = Math.min(Math.max(hx, 80), W - 80) + "px";
+        tip.style.top = T + 4 + "px";
+        tip.innerHTML = `<b>${fmtClock(h.t)}</b><br>` + series.map((s) => `${esc(s.label)}: <b>${h[s.key] == null ? "-" : h[s.key]}</b>`).join("<br>");
+        tip.style.transform = "translate(-50%, 0)";
+        box.appendChild(tip);
+      }
+    }
+    const hit = el("rect", {x: L, y: 0, width: pw, height: H, fill: "transparent"}, svg);
+    hit.addEventListener("mousemove", (ev) => {
+      const r = svg.getBoundingClientRect();
+      const px = (ev.clientX - r.left) / r.width * W;
+      hoverT = now - span + (px - L) / pw * span;
+      render();
+    });
+    hit.addEventListener("mouseleave", () => { hoverT = null; render(); });
+  }
+  function nearest(t) {
+    let best = null;
+    for (const h of hist) if (!best || Math.abs(h.t - t) < Math.abs(best.t - t)) best = h;
+    return best;
+  }
+
+  function render() {
+    const accent = "var(--accent)";
+    draw("sc-chart-backlog", [{key: "backlog", label: "남은 일", color: accent, area: true}]);
+    const wmax = lastKeda && lastKeda.enabled && lastKeda.max ? lastKeda.max : 0;
+    draw("sc-chart-workers", [
+      {key: "ready", label: "준비된 워커", color: accent, step: true},
+      {key: "desired", label: "KEDA가 원하는 수", color: "var(--muted)", step: true, dash: "5 4"},
+    ], wmax);
+    const mins = hist.length > 1 ? (hist[hist.length - 1].t - hist[0].t) / 60000 : 0;
+    $("sc-span").textContent = `기록 ${mins.toFixed(1)}분`;
+    $("sc-table").innerHTML = hist.slice(-40).reverse().map((h) =>
+      `<tr><td class="small">${fmtClock(h.t)}</td><td>${h.backlog ?? "-"}</td><td>${h.ready ?? "-"}</td><td>${h.desired ?? "-"}</td></tr>`).join("");
+  }
+
+  function showStats(d) {
+    const q = d.queue || {}, w = d.workers || {}, kd = d.keda || {}, pods = Array.isArray(d.pods) ? d.pods : [];
+    const errs = [];
+    if (q.error) errs.push("큐: " + q.error);
+    if (w.error) errs.push("워커: " + w.error);
+    $("sc-error").hidden = !errs.length;
+    $("sc-error").textContent = errs.join(" / ");
+
+    $("sc-backlog").textContent = q.backlog ?? "-";
+    $("sc-backlog-sub").textContent = q.runs != null ? `진행 중인 run ${q.runs}개` : "채점을 기다리거나 하는 중인 항목";
+    $("sc-ready").textContent = w.ready ?? "-";
+    $("sc-want").textContent = w.want ?? "-";
+    const term = pods.filter((p) => p.terminating).length, starting = pods.filter((p) => !p.ready && !p.terminating).length;
+    $("sc-pods-sub").textContent = `뜨는 중 ${starting}개 · 끄는 중 ${term}개`;
+
+    lastKeda = kd.error ? null : kd;
+    const on = kd.enabled === true;
+    $("sc-keda-off").hidden = on || !!kd.error;
+    $("sc-keda-reason").textContent = kd.reason ? `(${kd.reason})` : "";
+    $("sc-desired").textContent = on ? (kd.desired ?? "-") : "꺼짐";
+    $("sc-keda-sub").textContent = on ? `최소 ${kd.min ?? "-"} · 최대 ${kd.max ?? "-"} · 워커 하나에 ${kd.target ?? "-"}개` : (kd.error ? "읽지 못함" : "워커 수 고정");
+    $("sc-target").textContent = on ? kd.target ?? "-" : "-";
+    $("sc-min").textContent = on ? kd.min ?? "-" : "-";
+    $("sc-max").textContent = on ? kd.max ?? "-" : "-";
+
+    const until = q.paused_until;
+    const paused = until && until * 1000 > Date.now();
+    $("sc-limit").innerHTML = paused ? '<span class="badge wait">쉬는 중</span>' : '<span class="badge ok">정상</span>';
+    $("sc-limit-sub").textContent = paused ? `${fmtClock(until * 1000)}까지 기다립니다. 이때는 남은 일이 있어도 워커를 늘려도 빨라지지 않습니다.` : "한도에 걸리면 워커가 기다립니다";
+
+    $("sc-pod-count").textContent = `${pods.length}개`;
+    const nowSec = Date.now() / 1000;
+    $("sc-pods").innerHTML = d.pods && d.pods.error ? `<tr><td colspan="4" class="small muted">읽지 못했습니다: ${esc(d.pods.error)}</td></tr>`
+      : pods.length ? pods.map((p) => {
+        const badge = p.terminating ? '<span class="badge wait">끄는 중</span>'
+          : p.phase === "Running" && p.ready ? '<span class="badge ok">일하는 중</span>'
+          : `<span class="badge wait">${esc(p.reason || p.phase || "뜨는 중")}</span>`;
+        return `<tr><td class="small"><code>${esc(p.name)}</code></td><td>${badge}</td><td class="small muted hide-sm">${esc(p.node || "-")}</td><td class="small muted hide-sm">${p.created ? fmtAge(nowSec - p.created) : "-"}</td></tr>`;
+      }).join("") : '<tr><td colspan="4" class="small muted">워커 Pod가 없습니다</td></tr>';
+
+    const per = q.per_run || {};
+    const rows = Object.entries(per).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+    const big = rows.length ? rows[0][1] : 0;
+    $("sc-runs").innerHTML = rows.length ? rows.map(([run, n]) =>
+      `<div class="sc-bar"><code title="${esc(run)}">${esc(run)}</code><div class="track"><div class="fill" style="width:${Math.max(4, n / big * 100)}%"></div></div><b>${n}</b></div>`).join("")
+      : (q.legacy ? `예전 방식 큐에 ${q.legacy}개` : "남은 일이 없습니다");
+  }
+
+  async function tick() {
+    try {
+      const res = await fetch("/api/queue/scaling", {credentials: "same-origin", headers: {"Accept": "application/json"}});
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const d = await res.json();
+      showStats(d);
+      const kd = d.keda || {};
+      hist.push({
+        t: (d.at || Date.now() / 1000) * 1000,
+        backlog: d.queue && typeof d.queue.backlog === "number" ? d.queue.backlog : null,
+        ready: d.workers && typeof d.workers.ready === "number" ? d.workers.ready : null,
+        desired: kd.enabled && typeof kd.desired === "number" ? kd.desired : null,
+      });
+      while (hist.length && hist[hist.length - 1].t - hist[0].t > KEEP_MS) hist.shift();
+    } catch (e) {
+      $("sc-error").hidden = false;
+      $("sc-error").textContent = "값을 읽지 못했습니다: " + e.message;
+    }
+    render();
+  }
+  window.addEventListener("resize", render);
+  tick();
+  setInterval(() => { if (!document.hidden) tick(); }, POLL_MS);
+})();
+</script>
+{% endblock %}

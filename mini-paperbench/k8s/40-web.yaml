@@ -26,6 +26,13 @@ rules:
     resources: ["deployments"]
     resourceNames: ["judge-worker"]
     verbs: ["get", "update", "patch"]
+  # 자동 확장 화면(/admin/scaling)이 읽기만 한다. KEDA가 없으면 404로 "꺼짐"을 보여 준다
+  - apiGroups: ["keda.sh"]
+    resources: ["scaledobjects"]
+    verbs: ["get"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

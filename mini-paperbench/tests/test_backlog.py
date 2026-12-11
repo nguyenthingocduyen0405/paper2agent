@@ -113,3 +113,46 @@ def test_backlog_api_is_for_admin_and_service_token_only(temp_db, monkeypatch, r
         client.post("/login", data={"username": "tester", "password": "test-pass-123"},
                     headers={"Origin": "http://testserver"}, follow_redirects=False)
         assert client.get("/api/queue/backlog").status_code == 403
+
+
+def test_scaling_dashboard_shows_queue_even_when_kubernetes_cannot_be_read(temp_db, monkeypatch, r):
+    from fastapi.testclient import TestClient
+
+    from web import app as web_app, auth, k8s
+
+    async def _noop():
+        web_app._ready.set()
+
+    def _no_cluster():
+        raise RuntimeError("not in a cluster")
+
+    monkeypatch.setattr(web_app, "_orchestrate", _noop)
+    monkeypatch.setattr(web_app, "_cache_redis", lambda: r)
+    monkeypatch.setattr(k8s, "worker_replicas", lambda: {"want": 3, "ready": 2})
+    monkeypatch.setattr(k8s, "worker_pods", _no_cluster)
+    monkeypatch.setattr(k8s, "keda_scaling", lambda: {"enabled": True, "min": 1, "max": 8, "target": 4.0,
+                                                      "desired": 3, "current": 2})
+    auth.ensure_accounts()
+    auth.create_user("boss", "test-pass-123", role="admin")
+    auth.create_user("tester", "test-pass-123", role="user")
+    r.rpush(common.ACTIVE_RUNS, "old")
+    r.set(common.k("old", "total"), 5)
+
+    with TestClient(web_app.app, base_url="http://testserver") as client:
+        web_app._ready.set()
+        assert client.get("/api/queue/scaling").status_code == 401
+        client.post("/login", data={"username": "tester", "password": "test-pass-123"},
+                    headers={"Origin": "http://testserver"}, follow_redirects=False)
+        assert client.get("/api/queue/scaling").status_code == 403
+        client.post("/logout", headers={"Origin": "http://testserver"}, follow_redirects=False)
+        client.cookies.clear()
+
+        client.post("/login", data={"username": "boss", "password": "test-pass-123"},
+                    headers={"Origin": "http://testserver"}, follow_redirects=False)
+        d = client.get("/api/queue/scaling").json()
+        assert d["queue"]["backlog"] == 5
+        assert d["workers"] == {"want": 3, "ready": 2}
+        assert d["keda"]["desired"] == 3
+        assert "error" in d["pods"]  # 한 칸이 실패해도 나머지는 보인다
+        page = client.get("/admin/scaling")
+        assert page.status_code == 200 and "/api/queue/scaling" in page.text and "자동 확장" in page.text
