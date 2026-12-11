@@ -26,6 +26,10 @@ rules:
     resources: ["deployments"]
     resourceNames: ["judge-worker"]
     verbs: ["get", "update", "patch"]
+  # 자동 확장 화면의 "워커 하나 죽이기"(장애 시연). 코드에서 app=judge-worker Pod만 지운다(web/k8s.py kill_worker)
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
   # 자동 확장 화면(/admin/scaling)이 읽기만 한다. KEDA가 없으면 404로 "꺼짐"을 보여 준다
   - apiGroups: ["keda.sh"]
     resources: ["scaledobjects"]

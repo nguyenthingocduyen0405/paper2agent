@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.exc import DBAPIError, OperationalError, TimeoutError as SQLAlchemyTimeoutError
 
-from web import admin, auth, blob, db, gpu, k8s, orchestrator, preflight, records, runtime_profiles, shares, stats, store, usage_limit, views
+from web import admin, auth, blob, db, gpu, k8s, loadtest, orchestrator, preflight, records, runtime_profiles, shares, stats, store, usage_limit, views
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("web")
@@ -1169,9 +1169,15 @@ def admin_jobs(request: Request, status: str = "", owner: str = ""):
 
 
 @app.get("/admin/scaling", response_class=HTMLResponse)
-def admin_scaling(request: Request):
+def admin_scaling(request: Request, ok: str = "", n: int = 0, pod: str = ""):
     _require_admin(request)
-    return _render(request, "admin_scaling.html", {"at": time.time()})
+    # 버튼을 누른 뒤 돌아온 화면(POST → 303 → GET이라 새로 고침해도 다시 실행되지 않는다)
+    notice = {
+        "load": f"가짜 일 {n}개를 넣었습니다. 그래프에서 워커가 늘어나는지 보세요.",
+        "stop": f"부하 시험 {n}개를 멈췄습니다. 남은 일은 워커가 채점하지 않고 버립니다." if n else "멈출 부하 시험이 없습니다.",
+        "kill": f"워커 {pod[:63]}을(를) 지웠습니다. 새 Pod가 뜨고, 들고 있던 일은 약 {int(loadtest.CLAIM_IDLE_SEC)}초 뒤 다른 워커가 이어받습니다.",
+    }.get(ok, "")
+    return _scaling_page(request, notice=notice)
 
 
 @app.get("/api/queue/scaling")
@@ -1185,12 +1191,61 @@ def queue_scaling_api(request: Request) -> dict:
         out["queue"] = backlog(r) if r is not None else {"error": "REDIS_URL이 없습니다"}
     except Exception as e:
         out["queue"] = {"error": str(e)[:200]}
+    if r is not None:
+        for key, fn in (("stuck", loadtest.stuck), ("events", loadtest.events), ("loadtest_runs", loadtest.active_runs)):
+            try:
+                out[key] = fn(r)
+            except Exception as e:
+                out[key] = {"error": str(e)[:200]}
     for key, fn in (("workers", k8s.worker_replicas), ("pods", k8s.worker_pods), ("keda", k8s.keda_scaling)):
         try:
             out[key] = fn()
         except Exception as e:  # 쿠버네티스 밖(로컬 시험)이거나 권한이 없다
             out[key] = {"error": str(e)[:200]}
     return out
+
+
+def _scaling_page(request: Request, notice: str = "", error: str = "", status: int = 200):
+    return _render(request, "admin_scaling.html",
+                   {"at": time.time(), "notice": notice, "error": error, "max_items": loadtest.MAX_ITEMS}, status)
+
+
+@app.post("/admin/scaling/load")
+def admin_scaling_load(request: Request, n: int = Form(200)):
+    """부하 시험: 모의 채점 항목 n개를 넣는다(LLM을 부르지 않는다)."""
+    me = _require_admin(request)
+    r = _cache_redis()
+    if r is None:
+        return _scaling_page(request, error="REDIS_URL이 없어 일을 넣을 수 없습니다", status=503)
+    try:
+        run = loadtest.start(r, n, me["username"])
+    except ValueError as e:
+        return _scaling_page(request, error=str(e), status=400)
+    log.info("admin %s started load test %s (%d mock items)", me["username"], run, n)
+    return RedirectResponse(f"/admin/scaling?ok=load&n={n}", status_code=303)
+
+
+@app.post("/admin/scaling/stop")
+def admin_scaling_stop(request: Request):
+    me = _require_admin(request)
+    r = _cache_redis()
+    n = loadtest.stop(r, me["username"]) if r is not None else 0
+    return RedirectResponse(f"/admin/scaling?ok=stop&n={n}", status_code=303)
+
+
+@app.post("/admin/scaling/kill")
+def admin_scaling_kill(request: Request):
+    """장애 시연: judge 워커 Pod 하나를 갑자기 지운다."""
+    me = _require_admin(request)
+    try:
+        name = k8s.kill_worker()
+    except Exception as e:
+        return _scaling_page(request, error=f"워커를 지우지 못했습니다: {str(e)[:200]}", status=409)
+    r = _cache_redis()
+    if r is not None:
+        loadtest.add_event(r, "kill", "워커 종료")
+    log.info("admin %s killed worker pod %s (failure demo)", me["username"], name)
+    return RedirectResponse(f"/admin/scaling?ok=kill&pod={quote(name)}", status_code=303)
 
 
 @app.get("/admin/servers", response_class=HTMLResponse)

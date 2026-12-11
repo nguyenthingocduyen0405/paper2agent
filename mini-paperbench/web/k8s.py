@@ -213,6 +213,23 @@ def worker_pods() -> list[dict]:
     return sorted(out, key=lambda x: x["created"] or 0)
 
 
+def kill_worker(name: str = "") -> str:
+    """judge 워커 Pod 하나를 바로 지운다(grace 0: 갑자기 죽은 것처럼). 장애 시연용.
+    Deployment가 새 Pod를 띄우고, 죽은 Pod가 들고 있던 항목은 CLAIM_IDLE_SEC 뒤 다른 워커가 가져간다.
+    app=judge-worker 라벨이 붙은 Pod만 지운다. 지운 Pod 이름을 돌려준다."""
+    _, core, _ = _api()
+    pods = [p for p in core.list_namespaced_pod(NAMESPACE, label_selector="app=judge-worker").items
+            if p.metadata.deletion_timestamp is None and p.status.phase == "Running"]
+    if name:
+        pods = [p for p in pods if p.metadata.name == name]
+    if not pods:
+        raise LookupError("지울 수 있는 judge 워커 Pod가 없습니다")
+    import random
+    victim = random.choice(pods)
+    core.delete_namespaced_pod(victim.metadata.name, NAMESPACE, grace_period_seconds=0)
+    return victim.metadata.name
+
+
 def keda_scaling() -> dict:
     """KEDA ScaledObject(judge-worker)와 그 HPA의 상태. 꺼져 있거나 KEDA가 없으면 enabled=False.
     권한: k8s/40-web.yaml의 Role에 scaledobjects, horizontalpodautoscalers get이 있어야 한다."""

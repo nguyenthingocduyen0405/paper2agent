@@ -4,6 +4,30 @@
 {% block content %}
 {{ m.head("자동 확장", "남은 채점 일과 judge 워커 수를 3초마다 그립니다. 일이 쌓이면 워커가 늘고, 비면 줄어드는지 봅니다.", at) }}
 
+{% if notice %}<div class="alert info small">{{ notice }}</div>{% endif %}
+{% if error %}<div class="alert bad small">{{ error }}</div>{% endif %}
+
+<div class="card">
+  <div class="cardhead"><h2>시연</h2><span class="small muted">모의 채점이라 Claude 한도와 비용을 쓰지 않습니다</span></div>
+  <div class="sc-actions">
+    <form method="post" action="/admin/scaling/load" class="sc-act">
+      <div><b>1. 일 몰아넣기</b><div class="small muted">가짜 채점 일을 한 번에 넣습니다. 하나에 약 3초 걸립니다.</div></div>
+      <div class="sc-row">
+        <input type="number" name="n" value="200" min="1" max="{{ max_items }}" step="1" aria-label="일 개수"> 개
+        <button class="btn btn-primary btn-sm" type="submit">넣기</button>
+      </div>
+    </form>
+    <form method="post" action="/admin/scaling/kill" class="sc-act" data-confirm="judge 워커 Pod 하나를 바로 지울까요? 실제 작업이 돌고 있으면 그 항목은 약 2분 늦어집니다.">
+      <div><b>2. 워커 하나 죽이기</b><div class="small muted">Pod를 갑자기 지웁니다. 새 Pod가 뜨고, 들고 있던 일은 다른 워커가 이어받습니다.</div></div>
+      <div class="sc-row"><button class="btn btn-danger btn-sm" type="submit">죽이기</button></div>
+    </form>
+    <form method="post" action="/admin/scaling/stop" class="sc-act">
+      <div><b>3. 시험 멈추기</b><div class="small muted">남은 가짜 일을 버립니다. 진행 중인 시험: <span id="sc-lt-runs">-</span></div></div>
+      <div class="sc-row"><button class="btn btn-sm" type="submit">멈추기</button></div>
+    </form>
+  </div>
+</div>
+
 <div id="sc-keda-off" class="alert warn small" hidden>
   KEDA가 꺼져 있습니다. 지금 워커 수는 고정입니다. 켜려면 서버에서 <code>scripts/keda.sh on</code> 을 실행하세요.
   <span id="sc-keda-reason" class="muted"></span>
@@ -17,8 +41,8 @@
     <div class="small muted" id="sc-pods-sub">-</div></div>
   <div class="stat"><div class="muted small">KEDA 목표</div><div class="num" id="sc-desired">-</div>
     <div class="small muted" id="sc-keda-sub">-</div></div>
-  <div class="stat"><div class="muted small">Claude 한도</div><div class="num sm" id="sc-limit">-</div>
-    <div class="small muted" id="sc-limit-sub">한도에 걸리면 워커가 기다립니다</div></div>
+  <div class="stat"><div class="muted small">멈춘 일 (주인 잃은 일)</div><div class="num" id="sc-stuck">-</div>
+    <div class="small muted" id="sc-stuck-sub">-</div></div>
 </div>
 
 <div class="card">
@@ -27,7 +51,7 @@
   <div class="cardhead" style="margin-top:12px"><h2>워커 수</h2>
     <span class="small sc-legend"><span class="sc-key sc-key-ready"></span>준비된 워커 <span class="sc-key sc-key-desired"></span>KEDA가 원하는 수</span></div>
   <div class="sc-chart" id="sc-chart-workers"></div>
-  <p class="small muted">위아래 그래프는 같은 시간축입니다. 이 페이지를 연 뒤부터 기록합니다(최근 15분). 새로 고치면 기록이 지워집니다.</p>
+  <p class="small muted">위아래 그래프는 같은 시간축입니다. 이 페이지를 연 뒤부터 기록합니다(최근 15분). 버튼을 눌러도 이어서 그리고, 탭을 닫으면 지워집니다.</p>
   <details><summary class="small">표로 보기</summary>
     <table class="list"><thead><tr><th>시각</th><th>남은 일</th><th>준비된 워커</th><th>KEDA가 원하는 수</th></tr></thead><tbody id="sc-table"></tbody></table>
   </details>
@@ -49,6 +73,10 @@
       <div id="sc-runs" class="small muted">읽는 중…</div>
     </div>
     <div class="card">
+      <div class="cardhead"><h2>Claude 한도</h2><span id="sc-limit">-</span></div>
+      <p class="small muted" id="sc-limit-sub">한도에 걸리면 워커가 기다립니다</p>
+    </div>
+    <div class="card">
       <div class="cardhead"><h2>이렇게 움직입니다</h2></div>
       <ol class="small">
         <li>KEDA가 10초마다 <code>/api/queue/backlog</code> 의 남은 일을 읽습니다.</li>
@@ -56,6 +84,7 @@
         <li>늘릴 때는 15초마다 최대 4개씩 빨리 늘립니다.</li>
         <li>줄일 때는 2분 동안 일이 적어야 1분에 2개씩 천천히 줄입니다.</li>
         <li>값을 못 읽으면 워커 6개로 고정합니다(안전 모드).</li>
+        <li>워커가 죽으면 그 워커가 가져간 일은 "멈춘 일"로 남습니다. 약 <span id="sc-claim">120</span>초 뒤 다른 워커가 가져갑니다.</li>
       </ol>
     </div>
   </div>
@@ -73,6 +102,14 @@
   .sc-legend { color: var(--text); display: inline-flex; gap: 6px; align-items: center; }
   .sc-key { display: inline-block; width: 16px; height: 0; border-top: 2px solid var(--accent); margin-left: 8px; }
   .sc-key-desired { border-top: 2px dashed var(--muted); }
+  .sc-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .sc-act { display: flex; flex-direction: column; justify-content: space-between; gap: 10px; margin: 0;
+    padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+  .sc-row { display: flex; gap: 8px; align-items: center; }
+  .sc-row input[type=number] { width: 90px; }
+  @media (max-width: 800px) { .sc-actions { grid-template-columns: minmax(0, 1fr); } }
+  .sc-chart .ev line { stroke: var(--text); stroke-width: 1; stroke-dasharray: 2 3; }
+  .sc-chart .ev text { fill: var(--text); font-size: 11px; }
   .sc-bar { display: grid; grid-template-columns: minmax(0, 1.3fr) 2fr auto; gap: 8px; align-items: center; margin: 6px 0; color: var(--text); }
   .sc-bar code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .sc-bar .track { height: 8px; background: var(--bg); border-radius: 4px; overflow: hidden; }
@@ -82,7 +119,11 @@
 <script>
 (function () {
   const POLL_MS = 3000, KEEP_MS = 15 * 60 * 1000;
-  const hist = [];          // {t, backlog, ready, desired}
+  // 버튼을 누르면 페이지가 다시 열리므로 기록을 이 탭의 sessionStorage에 둔다(탭을 닫으면 지워진다)
+  const STORE = "pb-scaling-hist";
+  let hist = [];            // {t, backlog, ready, desired}
+  try { hist = JSON.parse(sessionStorage.getItem(STORE) || "[]").filter((h) => h && h.t > Date.now() - KEEP_MS); } catch (e) { hist = []; }
+  let evts = [];            // {t, kind, text} 서버에 남은 시연 기록(초)
   let lastKeda = null, hoverT = null;
   const $ = (id) => document.getElementById(id);
   const NS = "http://www.w3.org/2000/svg";
@@ -129,6 +170,14 @@
     for (let i = 0; i <= 3; i++) {
       const t = now - span + span * i / 3;
       el("text", {x: x(t), y: H - 4, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle"}, ax).textContent = fmtClock(t);
+    }
+    // 시연 기록(일 넣기, 워커 종료)을 세로 점선으로 표시한다. 위 그래프에만 글자를 단다.
+    const eg = el("g", {class: "ev"}, svg);
+    for (const ev of evts) {
+      const et = ev.t * 1000;
+      if (et < now - span || et > now) continue;
+      el("line", {x1: x(et), x2: x(et), y1: T, y2: T + ph}, eg);
+      if (series[0].key === "backlog") el("text", {x: x(et) + 4, y: T + 10}, eg).textContent = ev.text;
     }
     if (hist.length < 2) {
       el("text", {class: "empty", x: L + pw / 2, y: T + ph / 2, "text-anchor": "middle"}, svg).textContent = "값을 모으는 중입니다…";
@@ -228,6 +277,14 @@
     $("sc-limit").innerHTML = paused ? '<span class="badge wait">쉬는 중</span>' : '<span class="badge ok">정상</span>';
     $("sc-limit-sub").textContent = paused ? `${fmtClock(until * 1000)}까지 기다립니다. 이때는 남은 일이 있어도 워커를 늘려도 빨라지지 않습니다.` : "한도에 걸리면 워커가 기다립니다";
 
+    const st = d.stuck || {};
+    $("sc-stuck").textContent = st.stalled ?? "-";
+    $("sc-claim").textContent = st.claim_after_sec != null ? Math.round(st.claim_after_sec) : "120";
+    $("sc-stuck-sub").textContent = st.stalled
+      ? `가장 오래된 것 ${Math.round(st.oldest_sec)}초째. ${Math.round(st.claim_after_sec)}초가 되면 다른 워커가 가져갑니다`
+      : st.count != null ? `지금 하는 중 ${st.count}개. 30초 넘게 안 끝나면 여기 셉니다` : "-";
+    if (Array.isArray(d.events)) evts = d.events;
+    $("sc-lt-runs").textContent = Array.isArray(d.loadtest_runs) ? d.loadtest_runs.length + "개" : "-";
     $("sc-pod-count").textContent = `${pods.length}개`;
     const nowSec = Date.now() / 1000;
     $("sc-pods").innerHTML = d.pods && d.pods.error ? `<tr><td colspan="4" class="small muted">읽지 못했습니다: ${esc(d.pods.error)}</td></tr>`
@@ -260,6 +317,7 @@
         desired: kd.enabled && typeof kd.desired === "number" ? kd.desired : null,
       });
       while (hist.length && hist[hist.length - 1].t - hist[0].t > KEEP_MS) hist.shift();
+      try { sessionStorage.setItem(STORE, JSON.stringify(hist)); } catch (e) { /* 저장 공간이 없으면 이 화면에서만 그린다 */ }
     } catch (e) {
       $("sc-error").hidden = false;
       $("sc-error").textContent = "값을 읽지 못했습니다: " + e.message;
