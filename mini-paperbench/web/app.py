@@ -986,6 +986,23 @@ def job_live(request: Request, job_id: str):
     )
 
 
+@app.get("/api/queue/backlog")
+def queue_backlog_api(request: Request) -> dict:
+    """채점 큐에 남은 일(KEDA가 judge 워커 수를 정할 때 읽는다, k8s/60-judge-worker-keda.yaml).
+    관리자와 서비스 토큰(Authorization: Bearer)만 읽을 수 있다."""
+    if _user(request)["role"] not in ("admin", "service"):
+        raise HTTPException(403, "관리자만 볼 수 있습니다")
+    r = _cache_redis()
+    if r is None:
+        raise HTTPException(503, "REDIS_URL이 없습니다")
+    from judge.backlog import backlog
+    try:
+        return backlog(r)
+    except Exception as e:  # Redis가 잠깐 안 될 때: KEDA는 실패한 조회를 fallback 설정대로 처리한다
+        log.warning("queue backlog: %s", e)
+        raise HTTPException(503, "Redis에서 큐 상태를 읽지 못했습니다") from e
+
+
 @app.get("/api/jobs/{job_id}")
 def job_api(request: Request, job_id: str) -> dict:
     job = _job_or_404(request, job_id)

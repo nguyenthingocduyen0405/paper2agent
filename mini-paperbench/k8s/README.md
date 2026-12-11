@@ -135,6 +135,28 @@ $K delete pvc paperagent-data paperagent-caddy --ignore-not-found; sudo k3s kube
 scripts/bootstrap.sh                           # /data를 EFS로 마운트하고 PV를 EFS로 만든 뒤 모두 다시 띄운다
 ```
 
+## judge 워커 자동 확장 (KEDA)
+
+워커 수를 6개로 고정하지 않고, 큐에 남은 일만큼 1~8개 사이에서 자동으로 바꾼다.
+
+```
+웹 /api/queue/backlog ──(10초마다)── KEDA ──→ HPA ──→ judge-worker replicas
+```
+
+- 남은 일 = 모든 작업의 "아직 안 가져간 메시지 + 가져갔지만 ACK 안 된 메시지"(`judge/backlog.py`).
+  run마다 스트림 이름이 달라서 KEDA의 redis-streams 스케일러 대신 metrics-api 스케일러로 웹에 묻는다.
+- 목표: 워커 1개당 남은 일 5개(바꿀 수 있다). 최소 1개, 최대 8개. 조회가 3번 실패하면 6개로 둔다.
+- 인증: 웹의 서비스 토큰(Secret `web-secrets`의 `SERVICE_TOKEN`)을 Bearer로 보낸다. `.env`에 `SERVICE_TOKEN`이 있어야 한다.
+
+```bash
+scripts/keda.sh on        # KEDA 설치(처음 한 번) + 자동 확장 켜기. 웹 이미지가 이 커밋 이후여야 한다
+scripts/keda.sh watch     # 남은 일과 워커 수를 5초마다 본다(시연용)
+scripts/keda.sh off       # 끄고 워커 6개로 고정
+```
+
+시연: `scripts/keda.sh watch`를 켜 두고 웹에서 예제 논문을 모의 채점으로 2~3개 낸다. 남은 일이 늘면 워커가 늘고,
+다 끝나면 2분 뒤부터 1개까지 줄어든다. 켜 둔 동안 `k8s_run.sh scale`은 HPA가 곧 되돌린다.
+
 ## 구조
 
 | 리소스 | 하는 일 |
