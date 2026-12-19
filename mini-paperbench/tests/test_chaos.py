@@ -134,7 +134,7 @@ def test_chaos_pages_are_admin_only(temp_db, monkeypatch, r):
         exp = chaos.current(r)
         assert res.status_code == 303 and res.headers["location"] == f"/admin/chaos?exp={exp['id']}"
         page = client.get(res.headers["location"]).text
-        assert exp["id"] in page and "실험 멈추기" in page
+        assert exp["id"] in page and "테스트 중단" in page
         d = client.get(f"/api/chaos/{exp['id']}").json()
         assert d["status"] == "running" and d["report"]["summary"]["total"] == 5
 

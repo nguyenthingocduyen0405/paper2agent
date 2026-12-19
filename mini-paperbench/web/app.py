@@ -1190,9 +1190,9 @@ def admin_scaling(request: Request, ok: str = "", n: int = 0, pod: str = ""):
     _require_admin(request)
     # 버튼을 누른 뒤 돌아온 화면(POST → 303 → GET이라 새로 고침해도 다시 실행되지 않는다)
     notice = {
-        "load": f"가짜 일 {n}개를 넣었습니다. 그래프에서 워커가 늘어나는지 보세요.",
-        "stop": f"부하 시험 {n}개를 멈췄습니다. 남은 일은 워커가 채점하지 않고 버립니다." if n else "멈출 부하 시험이 없습니다.",
-        "kill": f"워커 {pod[:63]}을(를) 지웠습니다. 새 Pod가 뜨고, 들고 있던 일은 약 {int(loadtest.RECLAIM_AFTER_SEC)}초 뒤 다른 워커가 이어받습니다.",
+        "load": f"테스트 작업 {n}개를 대기열에 넣었습니다. 그래프에서 워커가 늘어나는 것을 확인하세요.",
+        "stop": f"테스트 {n}개를 중단했습니다. 남은 테스트 작업은 취소됩니다." if n else "진행 중인 테스트가 없습니다.",
+        "kill": f"워커 {pod[:63]}을(를) 강제 종료했습니다. 새 Pod가 뜨고, 처리 중이던 작업은 약 {int(loadtest.RECLAIM_AFTER_SEC)}초 뒤 다른 워커가 이어받습니다.",
     }.get(ok, "")
     return _scaling_page(request, notice=notice)
 
@@ -1233,7 +1233,7 @@ def admin_scaling_load(request: Request, n: int = Form(200)):
     me = _require_admin(request)
     r = _cache_redis()
     if r is None:
-        return _scaling_page(request, error="REDIS_URL이 없어 일을 넣을 수 없습니다", status=503)
+        return _scaling_page(request, error="REDIS_URL이 없어 작업을 넣을 수 없습니다", status=503)
     try:
         run = loadtest.start(r, n, me["username"])
     except ValueError as e:
@@ -1257,10 +1257,10 @@ def admin_scaling_kill(request: Request):
     try:
         name = k8s.kill_worker()
     except Exception as e:
-        return _scaling_page(request, error=f"워커를 지우지 못했습니다: {str(e)[:200]}", status=409)
+        return _scaling_page(request, error=f"워커를 종료하지 못했습니다: {str(e)[:200]}", status=409)
     r = _cache_redis()
     if r is not None:
-        loadtest.add_event(r, "kill", "워커 종료")
+        loadtest.add_event(r, "kill", "워커 강제 종료")
     log.info("admin %s killed worker pod %s (failure demo)", me["username"], name)
     return RedirectResponse(f"/admin/scaling?ok=kill&pod={quote(name)}", status_code=303)
 
@@ -1289,7 +1289,7 @@ def chaos_api(request: Request, exp_id: str) -> dict:
         raise HTTPException(503, "REDIS_URL이 없습니다")
     exp = chaos.load(r, exp_id)
     if exp is None:
-        raise HTTPException(404, "그런 실험이 없습니다")
+        raise HTTPException(404, "해당 테스트가 없습니다")
     if exp["status"] == "running":
         exp["report"] = chaos.report(r, exp)
     return exp

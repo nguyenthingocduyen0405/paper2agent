@@ -77,7 +77,7 @@ def start(r, n: int, by: str) -> str:
     leaves = [{"id": f"lt{i}", "requirements": f"load test item {i}", "task_category": CATEGORIES[i % 3],
                "preceding": []} for i in range(1, n + 1)]
     enqueue_run(r, run, paper, sub, leaves, global_queue=True, mock=True)
-    add_event(r, "load", f"가짜 일 {n}개")
+    add_event(r, "load", f"테스트 작업 {n}개")
     _cleanup_dirs(r)
     return run
 
@@ -87,7 +87,7 @@ def stop(r, by: str) -> int:
     for run in runs:
         r.set(k(run, "aborted"), f"load test stopped by {by}", nx=True)
     if runs:
-        add_event(r, "stop", "시험 중단")
+        add_event(r, "stop", "테스트 중단")
     return len(runs)
 
 

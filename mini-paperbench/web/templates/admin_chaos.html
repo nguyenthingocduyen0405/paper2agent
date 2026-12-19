@@ -1,29 +1,29 @@
 {% extends "base.html" %}
 {% import "_admin.html" as m with context %}
-{% block title %}장애 실험 - PaperAgent{% endblock %}
+{% block title %}장애 복구 테스트 - PaperAgent{% endblock %}
 {% block content %}
-{{ m.head("장애 실험", "모의 채점 일을 넣고, 정해 둔 시각에 judge 워커를 갑자기 죽입니다. 끝나면 유실·복구 시간·중복 채점을 리포트로 보여 줍니다.", at) }}
+{{ m.head("장애 복구 테스트", "모의 채점 작업을 처리하는 도중 정해 둔 시각에 judge 워커를 강제 종료하고, 작업 유실·복구 시간·중복 채점을 리포트로 확인합니다.", at) }}
 
 {% if error %}<div class="alert bad small">{{ error }}</div>{% endif %}
 
 <div class="cols">
   <div class="col-main">
     <div class="card">
-      <div class="cardhead"><h2>새 실험</h2><span class="small muted">모의 채점이라 Claude 한도와 비용을 쓰지 않습니다</span></div>
+      <div class="cardhead"><h2>새 테스트</h2><span class="small muted">테스트용 모의 채점이라 Claude 사용량과 비용이 들지 않습니다</span></div>
       {% if running %}
-      <div class="alert info small">실험 <code>{{ running.id }}</code> 진행 중입니다. 끝나거나 멈춘 뒤 새로 시작할 수 있습니다.</div>
-      <form method="post" action="/admin/chaos/stop" data-confirm="진행 중인 실험을 멈출까요? 남은 가짜 일은 버립니다.">
-        <button class="btn btn-sm" type="submit">실험 멈추기</button>
+      <div class="alert info small">테스트 <code>{{ running.id }}</code> 진행 중입니다. 끝나거나 중단한 뒤 새로 시작할 수 있습니다.</div>
+      <form method="post" action="/admin/chaos/stop" data-confirm="진행 중인 테스트를 중단할까요? 남은 테스트 작업은 취소됩니다.">
+        <button class="btn btn-sm" type="submit">테스트 중단</button>
       </form>
       {% else %}
-      <form method="post" action="/admin/chaos/start" class="ch-form" data-confirm="실험을 시작할까요? 정해 둔 시각에 judge 워커 Pod를 지웁니다. 실제 채점이 돌고 있으면 그 항목은 늦어질 수 있습니다.">
-        <label>일 개수 <input type="number" name="n" value="300" min="1" max="{{ max_items }}" required></label>
-        <label>워커 죽이기 횟수 <input type="number" name="kills" value="2" min="0" max="{{ max_kills }}" required></label>
-        <label>첫 종료(초 뒤) <input type="number" name="first_sec" value="20" min="1" max="600" required></label>
-        <label>종료 간격(초) <input type="number" name="every_sec" value="25" min="1" max="600" required></label>
-        <button class="btn btn-primary btn-sm" type="submit">실험 시작</button>
+      <form method="post" action="/admin/chaos/start" class="ch-form" data-confirm="테스트를 시작할까요? 정해 둔 시각에 judge 워커 Pod를 강제 종료합니다. 실제 채점이 진행 중이면 그 항목은 조금 늦어질 수 있습니다.">
+        <label>작업 수 <input type="number" name="n" value="300" min="1" max="{{ max_items }}" required></label>
+        <label>워커 장애 횟수 <input type="number" name="kills" value="2" min="0" max="{{ max_kills }}" required></label>
+        <label>첫 장애 시점(초) <input type="number" name="first_sec" value="20" min="1" max="600" required></label>
+        <label>장애 간격(초) <input type="number" name="every_sec" value="25" min="1" max="600" required></label>
+        <button class="btn btn-primary btn-sm" type="submit">테스트 시작</button>
       </form>
-      <p class="small muted">처음엔 워커가 늘어나는 중에 죽이고(20초), 그다음엔 가장 바쁠 때 죽이는(45초) 설정입니다. 300개면 약 2~3분 걸립니다.</p>
+      <p class="small muted">기본값은 워커가 늘어나는 중(20초)과 가장 바쁠 때(45초) 한 번씩 장애를 냅니다. 300개 기준 약 2~3분 걸립니다.</p>
       {% endif %}
     </div>
 
@@ -32,35 +32,35 @@
       <div class="cardhead"><h2>리포트 <code>{{ exp.id }}</code></h2><span id="ch-status" class="badge wait">-</span></div>
       <div id="ch-verdict" class="alert small" hidden></div>
       <div class="stats four">
-        <div class="stat"><div class="muted small">유실된 일</div><div class="num" id="ch-lost">-</div><div class="small muted">결과 없이 사라진 항목</div></div>
-        <div class="stat"><div class="muted small">가장 긴 복구 시간</div><div class="num" id="ch-recov">-</div><div class="small muted" id="ch-recov-sub">죽은 워커의 일이 다시 끝날 때까지</div></div>
-        <div class="stat"><div class="muted small">중복 채점</div><div class="num" id="ch-dup">-</div><div class="small muted">LLM이었다면 그만큼 비용이 더 듭니다</div></div>
+        <div class="stat"><div class="muted small">유실된 작업</div><div class="num" id="ch-lost">-</div><div class="small muted">결과 없이 사라진 작업</div></div>
+        <div class="stat"><div class="muted small">가장 긴 복구 시간</div><div class="num" id="ch-recov">-</div><div class="small muted" id="ch-recov-sub">장애 워커의 작업이 다시 완료될 때까지</div></div>
+        <div class="stat"><div class="muted small">중복 채점</div><div class="num" id="ch-dup">-</div><div class="small muted">실제 LLM 채점이라면 추가 비용이 드는 횟수</div></div>
         <div class="stat"><div class="muted small">처리량</div><div class="num" id="ch-tput">-</div><div class="small muted" id="ch-tput-sub">-</div></div>
       </div>
-      <div class="cardhead" style="margin-top:12px"><h2>10초마다 끝난 일과 워커 수</h2>
-        <span class="small ch-legend"><span class="ch-key ch-key-bar"></span>끝난 일 <span class="ch-key ch-key-line"></span>준비된 워커 <span class="ch-key ch-key-kill"></span>워커 종료</span></div>
+      <div class="cardhead" style="margin-top:12px"><h2>10초 단위 처리량과 워커 수</h2>
+        <span class="small ch-legend"><span class="ch-key ch-key-bar"></span>완료된 작업 <span class="ch-key ch-key-line"></span>실행 중인 워커 <span class="ch-key ch-key-kill"></span>장애 시점</span></div>
       <div class="ch-chart" id="ch-chart"></div>
-      <div class="cardhead" style="margin-top:12px"><h2>워커 종료와 복구</h2></div>
+      <div class="cardhead" style="margin-top:12px"><h2>장애별 복구 결과</h2></div>
       <table class="list">
-        <thead><tr><th>시각</th><th>지운 Pod</th><th>들고 있던 일</th><th>다시 끝남</th><th>가장 긴 복구</th></tr></thead>
+        <thead><tr><th>시점</th><th>종료된 Pod</th><th>처리 중이던 작업</th><th>재처리 완료</th><th>최장 복구 시간</th></tr></thead>
         <tbody id="ch-kills"><tr><td colspan="5" class="small muted">읽는 중…</td></tr></tbody>
       </table>
-      <p class="small muted">복구 시간 = 워커를 지운 시각부터, 그 워커가 들고 있던 항목을 다른 워커가 끝낸 시각까지. 모의 채점은 30초 동안 ACK가 없으면 다른 워커가 가져갑니다(<code>MOCK_CLAIM_IDLE_SEC</code>).</p>
+      <p class="small muted">복구 시간은 워커가 종료된 시점부터, 그 워커가 처리 중이던 작업을 다른 워커가 완료한 시점까지입니다. 모의 채점은 30초 동안 완료 신호(ACK)가 없으면 다른 워커가 이어받습니다(<code>MOCK_CLAIM_IDLE_SEC</code>).</p>
     </div>
     {% endif %}
   </div>
   <div class="col-side">
     <div class="card flush">
-      <div class="cardhead pad"><h2>지난 실험</h2></div>
+      <div class="cardhead pad"><h2>지난 테스트</h2></div>
       <table class="list">
-        <thead><tr><th>실험</th><th>결과</th></tr></thead>
+        <thead><tr><th>테스트</th><th>결과</th></tr></thead>
         <tbody>
         {% for e in exps %}
           <tr><td class="small"><a href="/admin/chaos?exp={{ e.id }}"><code>{{ e.id }}</code></a><div class="muted">{{ e.n }}개 · {{ fmt_time(e.started_at) }}</div></td>
             <td>{% if e.status == 'running' %}<span class="badge wait">진행 중</span>
               {% elif e.summary and e.summary.passed %}<span class="badge ok">통과</span>
-              {% elif e.status == 'stopped' %}<span class="badge">멈춤</span>
-              {% else %}<span class="badge bad">문제</span>{% endif %}</td></tr>
+              {% elif e.status == 'stopped' %}<span class="badge">중단</span>
+              {% else %}<span class="badge bad">실패</span>{% endif %}</td></tr>
         {% else %}
           <tr><td colspan="2" class="small muted">아직 없습니다</td></tr>
         {% endfor %}
@@ -68,12 +68,12 @@
       </table>
     </div>
     <div class="card">
-      <div class="cardhead"><h2>무엇을 확인하나</h2></div>
+      <div class="cardhead"><h2>확인하는 항목</h2></div>
       <ol class="small">
-        <li><b>유실 0건</b>: 워커가 죽어도 Redis Streams의 pending 목록에 남은 항목을 다른 워커가 XAUTOCLAIM으로 가져갑니다.</li>
-        <li><b>복구 시간</b>: 주인 잃은 일이 다시 끝나기까지 걸린 시간입니다.</li>
-        <li><b>중복 채점</b>: 죽기 직전 채점하던 항목만 한 번 더 채점해야 합니다. 그보다 많으면 문제입니다.</li>
-        <li><b>처리량</b>: 워커가 죽는 순간 잠깐 떨어지고, 새 Pod가 뜨면 돌아와야 합니다.</li>
+        <li><b>유실 0건</b>: 워커에 장애가 나도 Redis Streams의 pending 목록에 남은 작업을 다른 워커가 XAUTOCLAIM으로 이어받습니다.</li>
+        <li><b>복구 시간</b>: 장애로 중단된 작업이 다시 완료되기까지 걸린 시간입니다.</li>
+        <li><b>중복 채점</b>: 장애 시점에 처리 중이던 작업만 다시 채점되어야 합니다. 그보다 많으면 문제입니다.</li>
+        <li><b>처리량</b>: 장애 직후 잠깐 줄었다가, 새 Pod가 뜨면 원래대로 돌아와야 합니다.</li>
       </ol>
     </div>
   </div>
@@ -123,7 +123,7 @@
     const W = c.clientWidth || 600, H = c.clientHeight || 220, L = 36, R = 36, T = 16, B = 22;
     const pw = W - L - R, ph = H - T - B;
     c.innerHTML = "";
-    const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "끝난 일과 워커 수"}, c);
+    const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "처리량과 워커 수"}, c);
     const bs = rep.bucket_sec, comp = rep.completions || [], ws = rep.workers || [];
     const span = Math.max(comp.length * bs, ws.length ? ws[ws.length - 1].sec : 0, 60);
     const x = (s) => L + s / span * pw;
@@ -143,7 +143,7 @@
     comp.forEach((v, i) => {
       if (!v) return;
       el("rect", {x: x(i * bs) + 1, y: yc(v), width: Math.max(1, x(bs) - x(0) - 2), height: yc(0) - yc(v),
-                  fill: "var(--accent)", "fill-opacity": 0.35}, svg).appendChild(el("title", {})).textContent = `${i * bs}~${(i + 1) * bs}초: ${v}개`;
+                  fill: "var(--accent)", "fill-opacity": 0.35}, svg).appendChild(el("title", {})).textContent = `${i * bs}~${(i + 1) * bs}초: ${v}개 완료`;
     });
     let d = "";
     for (const w of ws) if (w.ready != null) d += (d ? `H${x(w.sec)}V${yw(w.ready)}` : `M${x(w.sec)},${yw(w.ready)}`);
@@ -151,7 +151,7 @@
     const kg = el("g", {class: "kill"}, svg);
     (rep.kills || []).forEach((k, i) => {
       el("line", {x1: x(k.at_sec), x2: x(k.at_sec), y1: T, y2: T + ph}, kg);
-      el("text", {x: x(k.at_sec) + 4, y: T + 10 + (i % 2) * 12}, kg).textContent = `종료 ${i + 1}`;
+      el("text", {x: x(k.at_sec) + 4, y: T + 10 + (i % 2) * 12}, kg).textContent = `장애 ${i + 1}`;
     });
   }
 
@@ -161,25 +161,25 @@
     const rep = exp.report || {}, s = rep.summary || {};
     const running = exp.status === "running";
     $("ch-status").className = "badge " + (running ? "wait" : s.passed ? "ok" : exp.status === "stopped" ? "" : "bad");
-    $("ch-status").textContent = running ? "진행 중" : s.passed ? "통과" : exp.status === "stopped" ? "멈춤" : exp.status === "timeout" ? "시간 초과" : "문제 있음";
+    $("ch-status").textContent = running ? "진행 중" : s.passed ? "통과" : exp.status === "stopped" ? "중단" : exp.status === "timeout" ? "시간 초과" : "실패";
     const v = $("ch-verdict");
     if (!running && exp.status !== "stopped") {
       v.hidden = false;
       v.className = "alert small " + (s.passed ? "info" : "bad");
       v.textContent = s.passed
-        ? `워커 ${s.kills}개를 죽였지만 ${s.total}개 모두 결과가 남았습니다. 주인 잃은 일 ${s.orphans}개는 가장 길게 ${sec(s.recovery_max_sec)} 만에 다시 끝났습니다.`
-        : `확인이 필요합니다: 유실 ${s.lost ?? "-"}개, 오류 ${s.errors}개, 복구 안 된 일 ${s.unrecovered}개.`;
+        ? `워커 장애 ${s.kills}번에도 작업 ${s.total}개가 모두 완료되었습니다. 장애로 중단된 작업 ${s.orphans}개는 최대 ${sec(s.recovery_max_sec)} 안에 다른 워커가 처리했습니다.`
+        : `확인이 필요합니다: 유실 ${s.lost ?? "-"}개, 오류 ${s.errors}개, 복구되지 않은 작업 ${s.unrecovered}개.`;
     } else v.hidden = true;
-    $("ch-lost").textContent = s.lost == null ? (running ? `남은 ${(s.total || 0) - (s.done || 0)}` : "-") : s.lost;
+    $("ch-lost").textContent = s.lost == null ? (running ? `대기 ${(s.total || 0) - (s.done || 0)}` : "-") : s.lost;
     $("ch-recov").textContent = sec(s.recovery_max_sec);
-    $("ch-recov-sub").textContent = s.orphans != null ? `주인 잃은 일 ${s.orphans}개 · 아직 안 끝남 ${s.unrecovered}개` : "-";
+    $("ch-recov-sub").textContent = s.orphans != null ? `중단된 작업 ${s.orphans}개 · 미완료 ${s.unrecovered}개` : "-";
     $("ch-dup").textContent = s.duplicates ?? "-";
     $("ch-tput").textContent = s.throughput_per_min == null ? "-" : s.throughput_per_min + "/분";
-    $("ch-tput-sub").textContent = s.makespan_sec != null ? `${s.done}개를 ${sec(s.makespan_sec)}에 · 워커 최대 ${s.peak_workers ?? "-"}개` : "-";
+    $("ch-tput-sub").textContent = s.makespan_sec != null ? `${s.done}개를 ${sec(s.makespan_sec)} 동안 처리 · 워커 최대 ${s.peak_workers ?? "-"}개` : "-";
     $("ch-kills").innerHTML = (rep.kills || []).length ? rep.kills.map((k) =>
-      `<tr><td>${k.at_sec}초</td><td class="small">${k.pod ? `<code>${esc(k.pod)}</code>` : `<span class="muted">실패: ${esc(k.error)}</span>`}</td>` +
+      `<tr><td>${k.at_sec}초</td><td class="small">${k.pod ? `<code>${esc(k.pod)}</code>` : `<span class="muted">종료 실패: ${esc(k.error)}</span>`}</td>` +
       `<td>${k.orphans}개</td><td>${k.recovered}개</td><td>${sec(k.recovery_max_sec)}</td></tr>`).join("")
-      : `<tr><td colspan="5" class="small muted">${running ? "아직 워커를 죽이지 않았습니다" : "워커를 죽이지 않은 실험입니다"}</td></tr>`;
+      : `<tr><td colspan="5" class="small muted">${running ? "아직 장애를 내지 않았습니다" : "장애 없이 진행한 테스트입니다"}</td></tr>`;
     chart(rep);
     return running;
   }

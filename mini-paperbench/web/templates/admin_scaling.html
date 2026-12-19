@@ -2,28 +2,28 @@
 {% import "_admin.html" as m with context %}
 {% block title %}자동 확장 - PaperAgent{% endblock %}
 {% block content %}
-{{ m.head("자동 확장", "남은 채점 일과 judge 워커 수를 3초마다 그립니다. 일이 쌓이면 워커가 늘고, 비면 줄어드는지 봅니다.", at) }}
+{{ m.head("자동 확장", "채점 대기열과 judge 워커 수를 3초마다 보여 줍니다. 대기열이 쌓이면 워커가 늘어나고, 비면 다시 줄어듭니다.", at) }}
 
 {% if notice %}<div class="alert info small">{{ notice }}</div>{% endif %}
 {% if error %}<div class="alert bad small">{{ error }}</div>{% endif %}
 
 <div class="card">
-  <div class="cardhead"><h2>시연</h2><span class="small muted">모의 채점이라 Claude 한도와 비용을 쓰지 않습니다</span></div>
+  <div class="cardhead"><h2>부하 테스트</h2><span class="small muted">테스트용 모의 채점이라 Claude 사용량과 비용이 들지 않습니다</span></div>
   <div class="sc-actions">
     <form method="post" action="/admin/scaling/load" class="sc-act">
-      <div><b>1. 일 몰아넣기</b><div class="small muted">가짜 채점 일을 한 번에 넣습니다. 하나에 약 3초 걸립니다.</div></div>
+      <div><b>1. 테스트 작업 넣기</b><div class="small muted">모의 채점 작업을 한 번에 대기열에 넣습니다. 작업 하나에 약 3초 걸립니다.</div></div>
       <div class="sc-row">
-        <input type="number" name="n" value="200" min="1" max="{{ max_items }}" step="1" aria-label="일 개수"> 개
-        <button class="btn btn-primary btn-sm" type="submit">넣기</button>
+        <input type="number" name="n" value="200" min="1" max="{{ max_items }}" step="1" aria-label="작업 수"> 개
+        <button class="btn btn-primary btn-sm" type="submit">시작</button>
       </div>
     </form>
-    <form method="post" action="/admin/scaling/kill" class="sc-act" data-confirm="judge 워커 Pod 하나를 바로 지울까요? 실제 작업이 돌고 있으면 그 항목은 약 2분 늦어집니다.">
-      <div><b>2. 워커 하나 죽이기</b><div class="small muted">Pod를 갑자기 지웁니다. 새 Pod가 뜨고, 들고 있던 일은 다른 워커가 이어받습니다.</div></div>
-      <div class="sc-row"><button class="btn btn-danger btn-sm" type="submit">죽이기</button></div>
+    <form method="post" action="/admin/scaling/kill" class="sc-act" data-confirm="judge 워커 Pod 하나를 강제로 종료할까요? 실제 채점이 진행 중이면 그 항목은 조금 늦어질 수 있습니다.">
+      <div><b>2. 워커 장애 내기</b><div class="small muted">워커 Pod 하나를 강제 종료합니다. 쿠버네티스가 새 Pod를 띄우고, 처리 중이던 작업은 다른 워커가 이어받습니다.</div></div>
+      <div class="sc-row"><button class="btn btn-danger btn-sm" type="submit">강제 종료</button></div>
     </form>
     <form method="post" action="/admin/scaling/stop" class="sc-act">
-      <div><b>3. 시험 멈추기</b><div class="small muted">남은 가짜 일을 버립니다. 진행 중인 시험: <span id="sc-lt-runs">-</span></div></div>
-      <div class="sc-row"><button class="btn btn-sm" type="submit">멈추기</button></div>
+      <div><b>3. 테스트 중단</b><div class="small muted">남은 테스트 작업을 취소합니다. 진행 중인 테스트: <span id="sc-lt-runs">-</span></div></div>
+      <div class="sc-row"><button class="btn btn-sm" type="submit">중단</button></div>
     </form>
   </div>
 </div>
@@ -35,25 +35,25 @@
 <div id="sc-error" class="alert bad small" hidden></div>
 
 <div class="stats four">
-  <div class="stat"><div class="muted small">남은 일</div><div class="num" id="sc-backlog">-</div>
-    <div class="small muted" id="sc-backlog-sub">채점을 기다리거나 하는 중인 항목</div></div>
-  <div class="stat"><div class="muted small">judge 워커 (준비됨 / 원하는 수)</div><div class="num"><span id="sc-ready">-</span><span class="of"> / <span id="sc-want">-</span></span></div>
+  <div class="stat"><div class="muted small">대기열</div><div class="num" id="sc-backlog">-</div>
+    <div class="small muted" id="sc-backlog-sub">채점 대기 중이거나 처리 중인 작업</div></div>
+  <div class="stat"><div class="muted small">judge 워커 (실행 중 / 목표)</div><div class="num"><span id="sc-ready">-</span><span class="of"> / <span id="sc-want">-</span></span></div>
     <div class="small muted" id="sc-pods-sub">-</div></div>
   <div class="stat"><div class="muted small">KEDA 목표</div><div class="num" id="sc-desired">-</div>
     <div class="small muted" id="sc-keda-sub">-</div></div>
-  <div class="stat"><div class="muted small">멈춘 일 (주인 잃은 일)</div><div class="num" id="sc-stuck">-</div>
+  <div class="stat"><div class="muted small">응답 없는 작업</div><div class="num" id="sc-stuck">-</div>
     <div class="small muted" id="sc-stuck-sub">-</div></div>
 </div>
 
 <div class="card">
-  <div class="cardhead"><h2>남은 일</h2><span class="small muted" id="sc-span">기록 0분</span></div>
+  <div class="cardhead"><h2>대기열</h2><span class="small muted" id="sc-span">기록 0분</span></div>
   <div class="sc-chart" id="sc-chart-backlog"></div>
   <div class="cardhead" style="margin-top:12px"><h2>워커 수</h2>
-    <span class="small sc-legend"><span class="sc-key sc-key-ready"></span>준비된 워커 <span class="sc-key sc-key-desired"></span>KEDA가 원하는 수</span></div>
+    <span class="small sc-legend"><span class="sc-key sc-key-ready"></span>실행 중인 워커 <span class="sc-key sc-key-desired"></span>KEDA 목표</span></div>
   <div class="sc-chart" id="sc-chart-workers"></div>
   <p class="small muted">위아래 그래프는 같은 시간축입니다. 이 페이지를 연 뒤부터 기록합니다(최근 15분). 버튼을 눌러도 이어서 그리고, 탭을 닫으면 지워집니다.</p>
   <details><summary class="small">표로 보기</summary>
-    <table class="list"><thead><tr><th>시각</th><th>남은 일</th><th>준비된 워커</th><th>KEDA가 원하는 수</th></tr></thead><tbody id="sc-table"></tbody></table>
+    <table class="list"><thead><tr><th>시각</th><th>대기열</th><th>실행 중인 워커</th><th>KEDA 목표</th></tr></thead><tbody id="sc-table"></tbody></table>
   </details>
 </div>
 
@@ -69,7 +69,7 @@
   </div>
   <div class="col-side">
     <div class="card">
-      <div class="cardhead"><h2>run별 남은 일</h2></div>
+      <div class="cardhead"><h2>테스트·작업별 대기열</h2></div>
       <div id="sc-runs" class="small muted">읽는 중…</div>
     </div>
     <div class="card">
@@ -79,12 +79,12 @@
     <div class="card">
       <div class="cardhead"><h2>이렇게 움직입니다</h2></div>
       <ol class="small">
-        <li>KEDA가 10초마다 <code>/api/queue/backlog</code> 의 남은 일을 읽습니다.</li>
-        <li>워커 수 = 남은 일 ÷ 워커 하나가 맡을 수(<span id="sc-target">-</span>), 올림. 최소 <span id="sc-min">-</span>, 최대 <span id="sc-max">-</span>.</li>
-        <li>늘릴 때는 15초마다 최대 4개씩 빨리 늘립니다.</li>
-        <li>줄일 때는 2분 동안 일이 적어야 1분에 2개씩 천천히 줄입니다.</li>
-        <li>값을 못 읽으면 워커 6개로 고정합니다(안전 모드).</li>
-        <li>워커가 죽으면 그 워커가 가져간 일은 "멈춘 일"로 남습니다. 약 <span id="sc-claim">120</span>초 뒤 다른 워커가 가져갑니다.</li>
+        <li>KEDA가 10초마다 <code>/api/queue/backlog</code> 에서 대기열 길이를 읽습니다.</li>
+        <li>워커 수 = 대기열 ÷ 워커 하나가 맡을 작업 수(<span id="sc-target">-</span>), 올림. 최소 <span id="sc-min">-</span>, 최대 <span id="sc-max">-</span>.</li>
+        <li>늘릴 때는 15초마다 최대 4개씩 빠르게 늘립니다.</li>
+        <li>줄일 때는 대기열이 적은 상태가 2분 이어지면 1분에 2개씩 천천히 줄입니다.</li>
+        <li>대기열을 읽지 못하면 워커를 6개로 유지합니다(안전 모드).</li>
+        <li>워커에 장애가 나면 처리 중이던 작업은 "응답 없는 작업"으로 표시되고, 약 <span id="sc-claim">120</span>초 뒤 다른 워커가 이어받습니다.</li>
       </ol>
     </div>
   </div>
@@ -171,7 +171,7 @@
       const t = now - span + span * i / 3;
       el("text", {x: x(t), y: H - 4, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle"}, ax).textContent = fmtClock(t);
     }
-    // 시연 기록(일 넣기, 워커 종료)을 세로 점선으로 표시한다. 위 그래프에만 글자를 단다.
+    // 테스트 기록(작업 넣기, 워커 강제 종료)을 세로 점선으로 표시한다. 위 그래프에만 글자를 단다.
     const eg = el("g", {class: "ev"}, svg);
     for (const ev of evts) {
       const et = ev.t * 1000;
@@ -235,11 +235,11 @@
 
   function render() {
     const accent = "var(--accent)";
-    draw("sc-chart-backlog", [{key: "backlog", label: "남은 일", color: accent, area: true}]);
+    draw("sc-chart-backlog", [{key: "backlog", label: "대기열", color: accent, area: true}]);
     const wmax = lastKeda && lastKeda.enabled && lastKeda.max ? lastKeda.max : 0;
     draw("sc-chart-workers", [
-      {key: "ready", label: "준비된 워커", color: accent, step: true},
-      {key: "desired", label: "KEDA가 원하는 수", color: "var(--muted)", step: true, dash: "5 4"},
+      {key: "ready", label: "실행 중인 워커", color: accent, step: true},
+      {key: "desired", label: "KEDA 목표", color: "var(--muted)", step: true, dash: "5 4"},
     ], wmax);
     const mins = hist.length > 1 ? (hist[hist.length - 1].t - hist[0].t) / 60000 : 0;
     $("sc-span").textContent = `기록 ${mins.toFixed(1)}분`;
@@ -256,18 +256,18 @@
     $("sc-error").textContent = errs.join(" / ");
 
     $("sc-backlog").textContent = q.backlog ?? "-";
-    $("sc-backlog-sub").textContent = q.runs != null ? `진행 중인 run ${q.runs}개` : "채점을 기다리거나 하는 중인 항목";
+    $("sc-backlog-sub").textContent = q.runs != null ? `진행 중인 작업 묶음 ${q.runs}개` : "채점 대기 중이거나 처리 중인 작업";
     $("sc-ready").textContent = w.ready ?? "-";
     $("sc-want").textContent = w.want ?? "-";
     const term = pods.filter((p) => p.terminating).length, starting = pods.filter((p) => !p.ready && !p.terminating).length;
-    $("sc-pods-sub").textContent = `뜨는 중 ${starting}개 · 끄는 중 ${term}개`;
+    $("sc-pods-sub").textContent = `시작 중 ${starting}개 · 종료 중 ${term}개`;
 
     lastKeda = kd.error ? null : kd;
     const on = kd.enabled === true;
     $("sc-keda-off").hidden = on || !!kd.error;
     $("sc-keda-reason").textContent = kd.reason ? `(${kd.reason})` : "";
     $("sc-desired").textContent = on ? (kd.desired ?? "-") : "꺼짐";
-    $("sc-keda-sub").textContent = on ? `최소 ${kd.min ?? "-"} · 최대 ${kd.max ?? "-"} · 워커 하나에 ${kd.target ?? "-"}개` : (kd.error ? "읽지 못함" : "워커 수 고정");
+    $("sc-keda-sub").textContent = on ? `최소 ${kd.min ?? "-"} · 최대 ${kd.max ?? "-"} · 워커당 작업 ${kd.target ?? "-"}개` : (kd.error ? "읽지 못함" : "워커 수 고정");
     $("sc-target").textContent = on ? kd.target ?? "-" : "-";
     $("sc-min").textContent = on ? kd.min ?? "-" : "-";
     $("sc-max").textContent = on ? kd.max ?? "-" : "-";
@@ -275,14 +275,14 @@
     const until = q.paused_until;
     const paused = until && until * 1000 > Date.now();
     $("sc-limit").innerHTML = paused ? '<span class="badge wait">쉬는 중</span>' : '<span class="badge ok">정상</span>';
-    $("sc-limit-sub").textContent = paused ? `${fmtClock(until * 1000)}까지 기다립니다. 이때는 남은 일이 있어도 워커를 늘려도 빨라지지 않습니다.` : "한도에 걸리면 워커가 기다립니다";
+    $("sc-limit-sub").textContent = paused ? `${fmtClock(until * 1000)}까지 기다립니다. 이 동안은 워커를 늘려도 실제 채점은 빨라지지 않습니다.` : "사용 한도에 도달하면 워커가 잠시 대기합니다";
 
     const st = d.stuck || {};
     $("sc-stuck").textContent = st.stalled ?? "-";
     $("sc-claim").textContent = st.claim_after_sec != null ? Math.round(st.claim_after_sec) : "120";
     $("sc-stuck-sub").textContent = st.stalled
-      ? `가장 오래된 것 ${Math.round(st.oldest_sec)}초째. ${Math.round(st.claim_after_sec)}초가 되면 다른 워커가 가져갑니다`
-      : st.count != null ? `지금 하는 중 ${st.count}개. 30초 넘게 안 끝나면 여기 셉니다` : "-";
+      ? `가장 오래된 작업 ${Math.round(st.oldest_sec)}초째 응답 없음. ${Math.round(st.claim_after_sec)}초가 지나면 다른 워커가 이어받습니다`
+      : st.count != null ? `처리 중 ${st.count}개. 30초 넘게 응답이 없으면 여기에 표시됩니다` : "-";
     if (Array.isArray(d.events)) evts = d.events;
     $("sc-lt-runs").textContent = Array.isArray(d.loadtest_runs) ? d.loadtest_runs.length + "개" : "-";
     $("sc-pod-count").textContent = `${pods.length}개`;
@@ -290,8 +290,8 @@
     $("sc-pods").innerHTML = d.pods && d.pods.error ? `<tr><td colspan="4" class="small muted">읽지 못했습니다: ${esc(d.pods.error)}</td></tr>`
       : pods.length ? pods.map((p) => {
         const badge = p.terminating ? '<span class="badge wait">끄는 중</span>'
-          : p.phase === "Running" && p.ready ? '<span class="badge ok">일하는 중</span>'
-          : `<span class="badge wait">${esc(p.reason || p.phase || "뜨는 중")}</span>`;
+          : p.phase === "Running" && p.ready ? '<span class="badge ok">실행 중</span>'
+          : `<span class="badge wait">${esc(p.reason || p.phase || "시작 중")}</span>`;
         return `<tr><td class="small"><code>${esc(p.name)}</code></td><td>${badge}</td><td class="small muted hide-sm">${esc(p.node || "-")}</td><td class="small muted hide-sm">${p.created ? fmtAge(nowSec - p.created) : "-"}</td></tr>`;
       }).join("") : '<tr><td colspan="4" class="small muted">워커 Pod가 없습니다</td></tr>';
 
@@ -300,7 +300,7 @@
     const big = rows.length ? rows[0][1] : 0;
     $("sc-runs").innerHTML = rows.length ? rows.map(([run, n]) =>
       `<div class="sc-bar"><code title="${esc(run)}">${esc(run)}</code><div class="track"><div class="fill" style="width:${Math.max(4, n / big * 100)}%"></div></div><b>${n}</b></div>`).join("")
-      : (q.legacy ? `예전 방식 큐에 ${q.legacy}개` : "남은 일이 없습니다");
+      : (q.legacy ? `이전 방식 대기열에 ${q.legacy}개` : "대기 중인 작업이 없습니다");
   }
 
   async function tick() {

@@ -72,11 +72,11 @@ def plan_kills(kills: int, first_sec: float, every_sec: float) -> list[float]:
 
 def start(r, n: int, kills: int, first_sec: float, every_sec: float, by: str) -> dict:
     if r.get(CURRENT):
-        raise ValueError("이미 진행 중인 실험이 있습니다. 끝나거나 멈춘 뒤 다시 시작하세요")
+        raise ValueError("이미 진행 중인 테스트가 있습니다. 끝나거나 중단한 뒤 다시 시작하세요")
     if not 0 <= kills <= MAX_KILLS:
-        raise ValueError(f"워커 종료 횟수는 0에서 {MAX_KILLS} 사이여야 합니다")
+        raise ValueError(f"워커 장애 횟수는 0에서 {MAX_KILLS} 사이여야 합니다")
     if not (1 <= first_sec <= 600 and 1 <= every_sec <= 600):
-        raise ValueError("시각은 1초에서 600초 사이여야 합니다")
+        raise ValueError("장애 시점과 간격은 1초에서 600초 사이여야 합니다")
     run = loadtest.start(r, n, by)   # n 범위는 여기서 확인한다
     exp = {
         "id": time.strftime("%m%d-%H%M%S") + "-" + secrets.token_hex(2),
@@ -87,7 +87,7 @@ def start(r, n: int, kills: int, first_sec: float, every_sec: float, by: str) ->
     r.set(CURRENT, exp["id"], ex=MAX_SEC + 600)
     r.lpush(LIST, exp["id"])
     r.ltrim(LIST, 0, KEEP - 1)
-    loadtest.add_event(r, "chaos", f"장애 실험 시작 ({n}개, 종료 {kills}번)")
+    loadtest.add_event(r, "chaos", f"장애 복구 테스트 시작 ({n}개, 장애 {kills}번)")
     return exp
 
 
@@ -128,7 +128,7 @@ def tick(r, kill_fn: Callable[[], str], workers_fn: Callable[[], dict], now: flo
             try:
                 pod = kill_fn()
                 exp["kills"].append({"t": now, "pod": pod})
-                loadtest.add_event(r, "kill", f"실험: 워커 종료 {done_kills + 1}")
+                loadtest.add_event(r, "kill", f"장애 {done_kills + 1}: 워커 강제 종료")
             except Exception as e:
                 exp["kills"].append({"t": now, "pod": None, "error": str(e)[:200]})
 
@@ -152,7 +152,7 @@ def _finish(r, exp: dict, status: str, now: float | None = None) -> None:
     save(r, exp)
     if r.get(CURRENT) == exp["id"]:
         r.delete(CURRENT)
-    loadtest.add_event(r, "chaos", "장애 실험 끝" if status == "finished" else "장애 실험 멈춤")
+    loadtest.add_event(r, "chaos", "장애 복구 테스트 완료" if status == "finished" else "장애 복구 테스트 중단")
 
 
 def _results(r, run: str) -> dict[str, dict]:
