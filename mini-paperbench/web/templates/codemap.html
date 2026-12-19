@@ -136,7 +136,12 @@
                   unsupported: "이 언어는 줄 수만 셉니다", skipped: "읽을 수 없는 파일입니다"};
   function h(tag, text, cls) { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; }
   function fileLink(path) {
-    const a = h("a", path, "mono small"); a.href = "#"; a.addEventListener("click", ev => { ev.preventDefault(); select(path); });
+    const a = h("a", path, "mono small"); a.href = "#";
+    a.addEventListener("click", ev => {
+      ev.preventDefault(); select(path); panel.scrollTop = 0;
+      const top = document.getElementById("cm-wrap").getBoundingClientRect().top;   // 목록 아래에서 눌러도 지도와 설명이 보이게
+      if (top < 0 || top > innerHeight * 0.6) window.scrollBy({top: top - 120, behavior: "smooth"});
+    });
     return a;
   }
   function select(path) {
