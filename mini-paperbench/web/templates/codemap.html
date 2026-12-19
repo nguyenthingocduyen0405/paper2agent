@@ -1,0 +1,226 @@
+{% extends "base.html" %}
+{% block title %}코드 지도 - {{ job.title }} - PaperAgent{% endblock %}
+{% block content %}
+{% set base = share_base or ('/jobs/' ~ job.id) %}
+<a class="back small" href="{{ base }}">작업으로 돌아가기</a>
+<h1>코드 지도</h1>
+<p class="sub">{{ job.title }} · 에이전트가 만든 코드가 어디서 시작해서 무엇을 부르는지 보여 줍니다. 코드는 실행하지 않고 읽기만 했습니다.</p>
+
+{% if cm.error %}
+<div class="card notice"><h2>코드 지도를 만들 수 없습니다</h2><p>{{ cm.error }}</p></div>
+{% else %}
+<div class="stats four">
+  <div class="stat"><div class="muted small">코드 파일</div><div class="num">{{ cm.stats.code_files }}</div><div class="muted small">전체 파일 {{ cm.stats.files }}개</div></div>
+  <div class="stat"><div class="muted small">코드 줄 수</div><div class="num">{{ "{:,}".format(cm.stats.lines) }}</div><div class="muted small">{{ cm.stats.langs }}</div></div>
+  <div class="stat"><div class="muted small">함수·클래스</div><div class="num">{{ cm.stats.symbols }}</div><div class="muted small">감지된 함수 호출 {{ cm.stats.calls }}개</div></div>
+  <div class="stat"><div class="muted small">파일 사이 연결</div><div class="num">{{ cm.stats.edges }}</div><div class="muted small">시작점 {{ cm.stats.entries }}개</div></div>
+</div>
+{% if cm.truncated %}<p class="small muted">파일이 너무 많아 앞의 {{ cm.files|length }}개만 분석했습니다.</p>{% endif %}
+
+<div class="cols">
+  <div class="col-main">
+    <div class="card">
+      <div class="cm-head">
+        <h2>구조 지도</h2>
+        <div class="cm-tools">
+          <span class="cm-legend"><i class="l-run"></i>실행함 <i class="l-import"></i>가져다 씀 <i class="l-include"></i>포함함</span>
+          <button class="btn btn-sm" type="button" data-zoom="-1" aria-label="작게">−</button>
+          <button class="btn btn-sm" type="button" data-zoom="0">맞추기</button>
+          <button class="btn btn-sm" type="button" data-zoom="1" aria-label="크게">+</button>
+        </div>
+      </div>
+      <p class="small muted">왼쪽이 시작점(<code>reproduce.sh</code> 등)이고, 오른쪽으로 갈수록 바탕에 깔린 코드입니다. 마우스를 올리면 연결된 파일만 남고, 누르면 오른쪽에 자세히 나옵니다.</p>
+      <div class="cm-wrap" id="cm-wrap"><svg id="cm-svg" role="img" aria-label="파일 연결 그림"></svg></div>
+    </div>
+
+    <div class="card">
+      <h2>파일 목록</h2>
+      <table class="list num-table cm-table" id="cm-table">
+        <thead><tr><th data-k="path">파일</th><th data-k="lang">언어</th><th data-k="lines">줄</th><th data-k="nsym">함수</th><th data-k="nout">쓰는 파일</th><th data-k="nin">쓰이는 곳</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <aside class="col-side">
+    <div class="card">
+      <h2>추천 읽기 순서</h2>
+      <p class="small muted">시작점에서 출발해 부르는 순서대로 골랐습니다.</p>
+      <ol class="cm-order" id="cm-order"></ol>
+    </div>
+    <div class="card cm-panel" id="cm-panel">
+      <p class="muted small">지도에서 파일을 누르면 여기에 설명이 나옵니다.</p>
+    </div>
+  </aside>
+</div>
+
+<script type="application/json" id="cm-data">{{ cm|tojson }}</script>
+<script>
+(() => {
+  const D = JSON.parse(document.getElementById("cm-data").textContent);
+  const BASE = {{ base|tojson }};
+  const NS = "http://www.w3.org/2000/svg";
+  const L = D.layout, W = L.node_w, H = L.node_h;
+  const byPath = new Map(D.files.map(f => [f.path, f]));
+  const outs = new Map(), ins = new Map();
+  for (const e of D.edges) {
+    (outs.get(e.s) || outs.set(e.s, []).get(e.s)).push(e);
+    (ins.get(e.t) || ins.set(e.t, []).get(e.t)).push(e);
+  }
+  const svg = document.getElementById("cm-svg");
+  const el = (tag, attrs, parent) => { const n = document.createElementNS(NS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); if (parent) parent.appendChild(n); return n; };
+  const short = (s, n) => s.length > n ? s.slice(0, n - 1) + "…" : s;
+  svg.setAttribute("viewBox", `0 0 ${L.w} ${L.h}`);
+  const defs = el("defs", {}, svg);
+  for (const k of ["import", "run", "include"]) {
+    const m = el("marker", {id: "cm-ar-" + k, viewBox: "0 0 10 10", refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: "auto"}, defs);
+    el("path", {d: "M0,0L10,5L0,10z", class: "cm-ah-" + k}, m);
+  }
+  const gE = el("g", {}, svg), gN = el("g", {}, svg);
+  const nodeEls = new Map(), edgeEls = [];
+  for (const e of D.edges) {
+    const a = L.pos[e.s], b = L.pos[e.t];
+    if (!a || !b) continue;
+    let d;
+    if (b.x > a.x) {
+      const x1 = a.x + W, y1 = a.y + H / 2, x2 = b.x, y2 = b.y + H / 2, mx = (x1 + x2) / 2;
+      d = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2 - 2},${y2}`;
+    } else {   // 같은 칸이거나 뒤로 가는 연결(서로 부르는 파일): 오른쪽 바깥으로 돌아 들어간다
+      const x1 = a.x + W, y1 = a.y + H / 2, x2 = b.x + W, y2 = b.y + H / 2;
+      const out = Math.max(x1, x2) + 36 + Math.min(40, Math.abs(y2 - y1) / 6);
+      d = `M${x1},${y1} C${out},${y1} ${out},${y2} ${x2 + 2},${y2}`;
+    }
+    const p = el("path", {d, class: "cm-edge cm-e-" + e.kind, "marker-end": `url(#cm-ar-${e.kind})`}, gE);
+    edgeEls.push([e, p]);
+  }
+  for (const f of D.files) {
+    const pos = L.pos[f.path];
+    if (!pos) continue;
+    const g = el("g", {class: "cm-node" + (f.entry ? " entry" : "") + (f.status !== "ok" ? " warn" : ""), transform: `translate(${pos.x},${pos.y})`, tabindex: 0}, gN);
+    el("rect", {width: W, height: H, rx: 8}, g);
+    el("rect", {width: 5, height: H, rx: 2, class: "cm-bar cm-lang-" + f.lang.replace(/[^A-Za-z]/g, "")}, g);
+    const name = f.path.split("/").pop(), dir = f.path.slice(0, -name.length);
+    el("text", {x: 14, y: 21, class: "cm-name"}, g).textContent = (f.entry ? "▶ " : "") + short(name, 24);
+    el("text", {x: 14, y: 38, class: "cm-meta"}, g).textContent = short(dir || "/", 20) + " · " + f.lines + "줄";
+    const t = el("title", {}, g); t.textContent = f.path;
+    g.addEventListener("mouseenter", () => focus(f.path));
+    g.addEventListener("mouseleave", () => focus(sel));
+    g.addEventListener("click", () => select(f.path));
+    g.addEventListener("keydown", ev => { if (ev.key === "Enter") select(f.path); });
+    nodeEls.set(f.path, g);
+  }
+  if (L.lone_col !== null && L.lone_col !== undefined) {
+    const x = 20 + L.lone_col * (W + 90);
+    el("text", {x, y: 12, class: "cm-colnote"}, gN).textContent = "다른 파일과 연결이 없는 파일";
+  }
+
+  let sel = null;
+  function focus(path) {
+    if (path && !nodeEls.has(path)) path = null;   // README 같은 코드 밖 파일은 지도에 없다
+    const keep = new Set();
+    if (path) {
+      keep.add(path);
+      for (const e of outs.get(path) || []) keep.add(e.t);
+      for (const e of ins.get(path) || []) keep.add(e.s);
+    }
+    for (const [p, g] of nodeEls) {
+      g.classList.toggle("dim", !!path && !keep.has(p));
+      g.classList.toggle("sel", p === sel);
+    }
+    for (const [e, p] of edgeEls) p.classList.toggle("dim", !!path && e.s !== path && e.t !== path);
+  }
+
+  const panel = document.getElementById("cm-panel");
+  const KIND = {import: "가져다 씀", run: "실행함", include: "포함함"};
+  const STATUS = {parse_failed: "문법 오류로 구조를 읽지 못했습니다", too_big: "파일이 커서 분석하지 않았습니다",
+                  unsupported: "이 언어는 줄 수만 셉니다", skipped: "읽을 수 없는 파일입니다"};
+  function h(tag, text, cls) { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; }
+  function fileLink(path) {
+    const a = h("a", path, "mono small"); a.href = "#"; a.addEventListener("click", ev => { ev.preventDefault(); select(path); });
+    return a;
+  }
+  function select(path) {
+    sel = path; focus(path);
+    const f = byPath.get(path);
+    panel.replaceChildren();
+    const title = h("h2", path.split("/").pop()); panel.appendChild(title);
+    panel.appendChild(h("div", path, "mono small muted"));
+    panel.appendChild(h("div", `${f.lang} · ${f.lines}줄 · 함수 ${f.symbols.length}개`, "small muted"));
+    if (f.entry) panel.appendChild(h("span", "시작점", "badge run"));
+    if (STATUS[f.status]) panel.appendChild(h("p", STATUS[f.status], "small cm-warn"));
+    if (f.purpose) { panel.appendChild(h("h3", "에이전트가 설계 단계에서 정한 역할")); panel.appendChild(h("p", f.purpose, "cm-purpose")); }
+    if (f.doc) { panel.appendChild(h("h3", "파일 맨 위 설명(docstring)")); panel.appendChild(h("p", f.doc, "small")); }
+    const list = (label, items) => {
+      if (!items.length) return;
+      panel.appendChild(h("h3", label));
+      const ul = h("ul", undefined, "cm-links");
+      for (const [p, k] of items) { const li = h("li"); li.appendChild(h("span", KIND[k] + " ", "muted small")); li.appendChild(fileLink(p)); ul.appendChild(li); }
+      panel.appendChild(ul);
+    };
+    list("이 파일이 쓰는 파일", (outs.get(path) || []).map(e => [e.t, e.kind]));
+    list("이 파일을 쓰는 곳", (ins.get(path) || []).map(e => [e.s, e.kind]));
+    if (f.symbols.length) {
+      panel.appendChild(h("h3", "함수와 클래스"));
+      const ul = h("ul", undefined, "cm-syms");
+      for (const s of f.symbols) {
+        const li = h("li");
+        li.appendChild(h("code", `${s.name}(${s.kind === "class" ? "" : s.args.join(", ")})`));
+        li.appendChild(h("span", ` ${s.line}줄`, "muted small"));
+        if (s.doc) li.appendChild(h("div", s.doc, "small muted"));
+        if (s.calls && s.calls.length) {
+          const c = h("div", "부르는 함수: ", "small cm-calls");
+          s.calls.forEach((x, i) => { if (i) c.appendChild(document.createTextNode(", "));
+            const a = h("a", x.name + "()" + (x.file !== path ? ` (${x.file.split("/").pop()})` : ""));
+            a.href = "#"; a.addEventListener("click", ev => { ev.preventDefault(); select(x.file); }); c.appendChild(a); });
+          li.appendChild(c);
+        }
+        ul.appendChild(li);
+      }
+      panel.appendChild(ul);
+    }
+    const open = h("a", "코드 보기", "btn btn-sm"); open.href = BASE + "/files/" + path.split("/").map(encodeURIComponent).join("/");
+    const act = h("div", undefined, "actions mt-s"); act.appendChild(open); panel.appendChild(act);
+  }
+
+  // 추천 읽기 순서
+  const ol = document.getElementById("cm-order");
+  for (const p of D.order) { const li = h("li"); li.appendChild(fileLink(p)); const f = byPath.get(p);
+    if (f && (f.purpose || f.doc)) li.appendChild(h("div", short(f.purpose || f.doc, 90), "small muted")); ol.appendChild(li); }
+
+  // 확대·축소: 처음에는 칸 너비에 맞춘다
+  const wrap = document.getElementById("cm-wrap");
+  let scale = 0;
+  function fitScale() {   // 칸 너비에 맞추되 글자가 읽히도록 너무 작게는 줄이지 않는다
+    return Math.max(0.8, Math.min(1, (wrap.clientWidth - 2) / L.w));
+  }
+  function zoom(z) {
+    scale = z === 0 ? fitScale() : Math.min(3, Math.max(0.3, scale * (z > 0 ? 1.25 : 0.8)));
+    svg.style.width = (L.w * scale) + "px"; svg.style.height = (L.h * scale) + "px";
+  }
+  document.querySelectorAll("[data-zoom]").forEach(b => b.addEventListener("click", () => zoom(+b.dataset.zoom)));
+  zoom(0);
+
+  // 파일 목록(정렬)
+  const rows = D.files.map(f => ({path: f.path, lang: f.lang, lines: f.lines, nsym: f.symbols.length,
+                                  nout: (outs.get(f.path) || []).length, nin: (ins.get(f.path) || []).length}));
+  let key = "lines", dir = -1;
+  const tbody = document.querySelector("#cm-table tbody");
+  function renderTable() {
+    rows.sort((a, b) => (a[key] < b[key] ? -1 : a[key] > b[key] ? 1 : 0) * dir);
+    tbody.replaceChildren();
+    for (const r of rows) {
+      const tr = h("tr"); const td = h("td"); td.appendChild(fileLink(r.path)); tr.appendChild(td);
+      for (const k of ["lang", "lines", "nsym", "nout", "nin"]) tr.appendChild(h("td", String(r[k])));
+      tbody.appendChild(tr);
+    }
+    document.querySelectorAll("#cm-table th").forEach(th => th.classList.toggle("on", th.dataset.k === key));
+  }
+  document.querySelectorAll("#cm-table th").forEach(th => th.addEventListener("click", () => {
+    dir = key === th.dataset.k ? -dir : (["path", "lang"].includes(th.dataset.k) ? 1 : -1); key = th.dataset.k; renderTable(); }));
+  renderTable();
+  const first = D.order[0];
+  if (first) { select(first); focus(null); }   // 처음에는 전체 모양이 보이게 흐리게 하지 않는다
+})();
+</script>
+{% endif %}
+{% endblock %}

@@ -404,3 +404,45 @@ ul.plain { margin: 8px 0 0; padding-left: 18px; }
   .scope-ex { flex-direction: column; align-items: flex-start; }
   .input-row { flex-direction: column; }
 }
+
+/* 코드 지도(/jobs/{id}/map): 에이전트가 만든 코드의 구조 */
+.cm-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.cm-head h2 { margin: 0; }
+.cm-tools { display: flex; align-items: center; gap: 6px; }
+.cm-legend { font-size: 12.5px; color: var(--muted); margin-right: 8px; display: inline-flex; align-items: center; gap: 4px; }
+.cm-legend i { display: inline-block; width: 18px; height: 0; border-top: 2px solid; margin-left: 8px; }
+.cm-legend i.l-run { border-color: #7a5af8; }
+.cm-legend i.l-import { border-color: #98a2b3; }
+.cm-legend i.l-include { border-color: #0e9384; border-top-style: dashed; }
+.cm-wrap { overflow: auto; max-height: 640px; border: 1px solid var(--line); border-radius: 10px; background: #fafbfc; }
+#cm-svg { display: block; }
+.cm-node { cursor: pointer; }
+.cm-node rect:first-child { fill: #fff; stroke: #d0d5dd; stroke-width: 1; }
+.cm-node:hover rect:first-child, .cm-node:focus rect:first-child { stroke: var(--accent); }
+.cm-node.sel rect:first-child { stroke: var(--accent); stroke-width: 2.5; fill: var(--accent-weak); }
+.cm-node.entry rect:first-child { stroke: #7a5af8; }
+.cm-node.warn rect:first-child { stroke-dasharray: 4 3; }
+.cm-node.dim, .cm-edge.dim { opacity: .15; }
+.cm-node:focus { outline: none; }
+.cm-name { font-size: 13.5px; font-weight: 700; fill: var(--text); }
+.cm-meta { font-size: 11.5px; fill: var(--muted); }
+.cm-colnote { font-size: 12px; fill: var(--muted); }
+.cm-bar { fill: #98a2b3; }
+.cm-lang-Python { fill: #2f5bea; } .cm-lang-Shell { fill: #7a5af8; } .cm-lang-C, .cm-lang-CUDA { fill: #0e9384; }
+.cm-lang-Rust { fill: #c4320a; } .cm-lang-Java { fill: #b54708; } .cm-lang-Lean { fill: #12805c; }
+.cm-edge { fill: none; stroke-width: 1.6; }
+.cm-e-import { stroke: #98a2b3; } .cm-e-run { stroke: #7a5af8; stroke-width: 2; } .cm-e-include { stroke: #0e9384; stroke-dasharray: 5 4; }
+.cm-ah-import { fill: #98a2b3; } .cm-ah-run { fill: #7a5af8; } .cm-ah-include { fill: #0e9384; }
+.cm-order { margin: 0; padding-left: 20px; }
+.cm-order li { margin: 6px 0; }
+.cm-panel h2 { margin-bottom: 2px; }
+.cm-panel h3 { font-size: 14px; margin: 16px 0 6px; }
+.cm-purpose { background: var(--accent-weak); border-radius: 8px; padding: 10px 12px; margin: 0; font-size: 14px; }
+.cm-warn { color: var(--bad); }
+.cm-links, .cm-syms { list-style: none; padding: 0; margin: 0; }
+.cm-links li { margin: 3px 0; }
+.cm-syms li { padding: 7px 0; border-top: 1px solid var(--line); }
+.cm-syms li:first-child { border-top: 0; }
+.cm-calls { margin-top: 2px; }
+.cm-table th { cursor: pointer; user-select: none; }
+.cm-table th.on { color: var(--accent); }

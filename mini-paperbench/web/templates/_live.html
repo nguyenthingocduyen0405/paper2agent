@@ -330,6 +330,7 @@
 
       <div class="card">
         <h2>만든 파일</h2>
+        <div class="actions"><a class="btn btn-sm" href="{{ base }}/map">코드 지도 보기</a></div>
         <ul class="files">
           {% for f in res.files %}
           <li><a href="{{ base }}/files/{{ f.path }}">{{ f.path }}</a><span class="muted small">{{ f.size_label }}</span></li>

@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.exc import DBAPIError, OperationalError, TimeoutError as SQLAlchemyTimeoutError
 
-from web import admin, auth, blob, chaos, db, gpu, k8s, loadtest, orchestrator, preflight, records, runtime_profiles, shares, stats, store, usage_limit, views
+from web import admin, auth, blob, chaos, codemap, db, gpu, k8s, loadtest, orchestrator, preflight, records, runtime_profiles, shares, stats, store, usage_limit, views
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("web")
@@ -1074,6 +1074,18 @@ def download_report(request: Request, job_id: str):
                     headers={"Content-Disposition": f'attachment; filename="paperagent-{job_id}-report.md"'})
 
 
+def _codemap(job: dict) -> dict:
+    """에이전트가 만든 코드의 구조(web/codemap.py). 설계 단계의 plan.json이 있으면 파일 역할 설명을 함께 보여 준다."""
+    plan = store.DATA / "agent_runs" / job["id"] / "plan.json"
+    return codemap.analyze_job(_submission_dir(job), None if job.get("skip_agent") else plan)
+
+
+@app.get("/jobs/{job_id}/map", response_class=HTMLResponse)
+def job_codemap(request: Request, job_id: str):
+    job = _job_or_404(request, job_id)
+    return _render(request, "codemap.html", {"job": job, "cm": _codemap(job), "share_base": ""})
+
+
 @app.get("/jobs/{job_id}/files/{path:path}", response_class=HTMLResponse)
 def view_file(request: Request, job_id: str, path: str):
     job = _job_or_404(request, job_id)
@@ -1508,6 +1520,13 @@ def shared_download_report(request: Request, token: str):
         Response(report, media_type="text/markdown; charset=utf-8",
                  headers={"Content-Disposition": f'attachment; filename="paperagent-{job["id"]}-report.md"'})
     )
+
+
+@app.get("/s/{token}/map", response_class=HTMLResponse)
+def shared_codemap(request: Request, token: str):
+    _share_info, job = _resolve_share_or_404(request, token)
+    return _apply_share_headers(
+        _render(request, "codemap.html", {"job": job, "cm": _codemap(job), "share_base": f"/s/{token}"}))
 
 
 @app.get("/s/{token}/files/{path:path}", response_class=HTMLResponse)
