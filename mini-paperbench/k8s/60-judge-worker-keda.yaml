@@ -7,7 +7,8 @@
 # - 최소 1개는 늘 둔다(첫 항목을 바로 시작하고, 오케스트레이터가 "진행 없음"으로 오해하지 않게).
 # - 최대 8개: t3.large 2대 기준. 워커가 많아도 LLM 속도 제한(ratelimit.py)은 모든 워커가 같이 쓴다.
 # - 조회가 3번 연속 실패하면(웹이나 Redis가 내려감) 예전처럼 6개로 둔다(fallback).
-# - 줄일 때는 2분 동안 지켜본 뒤 줄인다. 채점 중인 워커가 지워져도 그 항목은 CLAIM_IDLE_SEC 뒤 다른 워커가 이어서 한다.
+# - 줄일 때는 2분 동안 지켜본 뒤 1분에 2개씩 줄인다. 줄어드는 워커는 SIGTERM을 받고 지금 항목을 끝낸 뒤 나간다
+#   (30-judge-worker.yaml의 terminationGracePeriodSeconds). cooldownPeriod는 0개로 줄일 때만 쓰인다(min이 1이라 지금은 안 쓰임).
 #
 # 인증: 웹의 서비스 토큰(Secret web-secrets의 SERVICE_TOKEN)을 Bearer로 보낸다.
 ---

@@ -154,15 +154,20 @@ scripts/keda.sh watch     # 남은 일과 워커 수를 5초마다 본다(시연
 scripts/keda.sh off       # 끄고 워커 6개로 고정
 ```
 
-시연: `scripts/keda.sh watch`를 켜 두고 웹에서 예제 논문을 모의 채점으로 2~3개 낸다. 남은 일이 늘면 워커가 늘고,
-다 끝나면 2분 뒤부터 1개까지 줄어든다. 켜 둔 동안 `k8s_run.sh scale`은 HPA가 곧 되돌린다.
+시연: `scripts/keda.sh watch`를 켜 두고 관리 > 자동 확장에서 **일 몰아넣기**로 200~400개를 넣는다(목표가 워커당 5개라
+예제 논문 몇 개로는 남은 일이 적어 워커가 거의 늘지 않는다). 남은 일이 늘면 15초 안에 워커가 늘고, 다 끝나면
+2분 지켜본 뒤 1분에 2개씩 1개까지 줄어든다(8개 → 1개 약 5분). `cooldownPeriod`는 0개로 줄일 때만 쓰여 지금은 효과가 없다.
+Claude 사용 한도로 쉬는 중에도 모의 채점(부하 시험)은 돈다. 그동안 실제 채점의 남은 일은 워커 수에 넣지 않는다.
+`scripts/keda.sh status`의 "KEDA 조회: Ready=True"로 KEDA가 웹 API를 실제로 읽는지 본다. 켜 둔 동안 `k8s_run.sh scale`은 HPA가 곧 되돌린다.
 
 화면으로 보기: 관리 > 자동 확장(`/admin/scaling`). 남은 일과 워커 수를 같은 시간축의 그래프 두 개로 3초마다 그린다.
 같은 화면의 시연 버튼:
 
 - **일 몰아넣기**: 모의 채점 항목 n개(최대 1000)를 `loadtest-*` run으로 넣는다. LLM을 부르지 않아 한도와 비용이 들지 않는다.
 - **워커 하나 죽이기**: judge 워커 Pod 하나를 grace 0으로 지운다. 그 Pod가 가져간 항목은 "멈춘 일"로 보이다가
-  `CLAIM_IDLE_SEC`(기본 120초) 뒤 다른 워커가 XAUTOCLAIM으로 가져간다. 웹 Role에 pods delete 권한이 필요하다(40-web.yaml).
+  `MOCK_CLAIM_IDLE_SEC`(기본 30초) 뒤 다른 워커가 XAUTOCLAIM으로 가져간다. 실제 채점 항목은 `CLAIM_IDLE_SEC`(ConfigMap 900초) 뒤다.
+  웹 Role에 pods delete 권한이 필요하다(40-web.yaml). 이 권한은 라벨로 좁힐 수 없어 네임스페이스의 모든 Pod에 걸린다.
+  코드는 `app=judge-worker` Pod만 지운다.
 - **시험 멈추기**: 남은 `loadtest-*` run을 중단한다. 실제 작업은 건드리지 않는다.
 
 ## 구조
@@ -178,7 +183,8 @@ scripts/keda.sh off       # 끄고 워커 6개로 고정
 | Job `task-generator`, `analyze`, `agent-run` | `k8s/jobs/`의 템플릿. `k8s_run.sh`가 채워서 실행한다 |
 
 - 데이터는 PVC `paperagent-data`에 있다. AWS는 EFS라서 어느 노드의 Pod든 같은 데이터를 보고, 학교 서버는 노드 디스크의 `/data`다.
-- 장애 복구는 로컬과 같다. Pod가 지워지면 그 Pod가 처리하던 작업은 `CLAIM_IDLE_SEC`(120초) 뒤 다른 워커가 가져간다.
+- 장애 복구는 로컬과 같다. Pod가 갑자기 죽으면 그 Pod가 처리하던 작업은 `CLAIM_IDLE_SEC`(ConfigMap 900초, 모의 채점은 30초) 뒤 다른 워커가 가져간다.
+  KEDA가 줄이거나 배포로 Pod를 바꿀 때(SIGTERM)는 워커가 지금 항목을 끝내고 ACK한 뒤 나간다(`terminationGracePeriodSeconds: 660`).
 - Redis Pod나 EC2가 다시 떠도 AOF에서 큐와 결과를 되살린다. 큐를 비우려면 Redis Pod를 내리고 /var/lib/paperagent/redis를 지운다.
 
 ## 웹 화면

@@ -4,7 +4,7 @@
   워커는 항목마다 MOCK_DELAY_SEC(기본 3초) 기다린 뒤 무작위 판정을 낸다.
 - stop: 아직 남은 시험 run을 중단한다. 워커는 중단된 run의 항목을 채점하지 않고 버린다.
 - stuck: 워커가 가져갔지만 아직 끝내지 않은 항목. 워커를 갑자기 죽이면 그 워커가 들고 있던 항목이 여기 남고,
-  CLAIM_IDLE_SEC가 지나면 다른 워커가 가져간다(XAUTOCLAIM).
+  MOCK_CLAIM_IDLE_SEC(기본 30초)가 지나면 다른 워커가 가져간다(XAUTOCLAIM). 실제 채점은 CLAIM_IDLE_SEC(k8s 900초).
 - 시험과 워커 종료는 events 목록에 남겨 그래프에 세로선으로 표시한다.
 
 시험 run의 키는 다른 run처럼 RUN_TTL_SEC 뒤 저절로 지워진다. 작업 기록(DB)에는 남지 않는다.
@@ -12,11 +12,15 @@
 from __future__ import annotations
 
 import json
+import secrets
 import shutil
 import time
 from pathlib import Path
 
-from judge.common import ACTIVE_RUNS, CLAIM_IDLE_SEC, GROUP, k
+from judge.common import ACTIVE_RUNS, CLAIM_IDLE_SEC, GROUP, MOCK_CLAIM_IDLE_SEC, k
+
+# 시험 run은 모의 채점이라 죽은 워커의 항목을 이 시간 뒤 되찾는다(judge/worker.py claim_idle_sec)
+RECLAIM_AFTER_SEC = min(MOCK_CLAIM_IDLE_SEC, CLAIM_IDLE_SEC)
 from judge.generate_tasks import enqueue_run
 
 PREFIX = "loadtest-"
@@ -62,7 +66,7 @@ def start(r, n: int, by: str) -> str:
     """모의 채점 항목 n개를 넣고 run 이름을 돌려준다."""
     if not 1 <= n <= MAX_ITEMS:
         raise ValueError(f"항목 수는 1에서 {MAX_ITEMS} 사이여야 합니다")
-    run = f"{PREFIX}{time.strftime('%m%d-%H%M%S')}"
+    run = f"{PREFIX}{time.strftime('%m%d-%H%M%S')}-{secrets.token_hex(2)}"   # 같은 초에 두 번 눌러도 이름이 겹치지 않게
     base = _root() / run
     paper, sub = base / "paper", base / "submission"
     paper.mkdir(parents=True, exist_ok=True)
@@ -104,7 +108,7 @@ def stuck(r) -> dict:
             count += 1
             stalled += idle > STALLED_SEC
             oldest = max(oldest, idle)
-    return {"count": count, "stalled": stalled, "oldest_sec": round(oldest, 1), "claim_after_sec": CLAIM_IDLE_SEC}
+    return {"count": count, "stalled": stalled, "oldest_sec": round(oldest, 1), "claim_after_sec": RECLAIM_AFTER_SEC}
 
 
 def _cleanup_dirs(r) -> None:

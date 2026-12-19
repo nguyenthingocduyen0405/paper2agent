@@ -325,8 +325,12 @@
     render();
   }
   window.addEventListener("resize", render);
-  tick();
-  setInterval(() => { if (!document.hidden) tick(); }, POLL_MS);
+  // 앞 요청이 끝난 뒤에 다음 요청을 잡는다(서버가 느릴 때 요청이 겹겹이 쌓이지 않게)
+  async function loop() {
+    if (!document.hidden) await tick();
+    setTimeout(loop, POLL_MS);
+  }
+  loop();
 })();
 </script>
 {% endblock %}

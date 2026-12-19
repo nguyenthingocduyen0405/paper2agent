@@ -118,11 +118,11 @@ def test_kill_worker_deletes_only_a_running_judge_worker_pod_at_once(monkeypatch
         return NS(metadata=NS(name=name, deletion_timestamp=deleting), status=NS(phase=phase))
 
     class Core:
-        def list_namespaced_pod(self, ns, label_selector=""):
+        def list_namespaced_pod(self, ns, label_selector="", **_kw):
             calls["selector"] = label_selector
             return NS(items=[pod("w-old", deleting="now"), pod("w-pending", phase="Pending"), pod("w-run")])
 
-        def delete_namespaced_pod(self, name, ns, grace_period_seconds=None):
+        def delete_namespaced_pod(self, name, ns, grace_period_seconds=None, **_kw):
             calls["deleted"] = (name, grace_period_seconds)
 
     monkeypatch.setattr(k8s, "_api", lambda: (None, Core(), None))

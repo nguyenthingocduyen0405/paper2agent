@@ -29,6 +29,7 @@ import collections
 import json
 import os
 import random
+import signal
 import socket
 import sys
 import time
@@ -37,7 +38,8 @@ from pathlib import Path
 from redis.exceptions import ResponseError
 
 from judge.common import (ACTIVE_RUNS, CLAIM_IDLE_SEC, GLOBAL_STREAM, GROUP, MAX_DELIVERIES,
-                          MULTI_RUN_IDS, RATE_LIMIT_RPM, RATE_LIMIT_TPM, connect, k, llm_paused_until, pause_llm)
+                          MOCK_CLAIM_IDLE_SEC, MULTI_RUN_IDS, RATE_LIMIT_RPM, RATE_LIMIT_TPM, connect, is_mock_run, k,
+                          llm_paused_until, pause_llm)
 from judge.judge import (GROUP_TOKENS_PER_CELL, is_fatal_llm_error, is_quota_error, judge_group, judge_leaf,
                          quota_resets_at, read_submission)
 from judge.ratelimit import RateLimiter
@@ -45,6 +47,7 @@ from judge.ratelimit import RateLimiter
 MAX_RUN_CACHE = 16
 # multi-run 모드에서 죽은 워커가 들고 있던 항목을 이 간격(초)마다 찾는다(CLAIM_IDLE_SEC보다 훨씬 짧으면 된다)
 RECLAIM_EVERY_SEC = float(os.environ.get("RECLAIM_EVERY_SEC", "15"))
+RECLAIM_SCAN_PAGES = 20
 # 캐시를 채우는 첫 채점을 다른 워커가 기다리는 최대 시간(초). 기다리는 동안에도 메시지를 들고 있으므로
 # 기다린 시간 + 채점 시간(claude-bridge 최대 600초)이 CLAIM_IDLE_SEC보다 짧아야 다른 워커가 같은 항목을 되찾아 가지
 # 않는다(k8s: 900초 → 120초). 첫 채점이 이보다 오래 걸리면 기다리던 워커는 캐시 없이 채점한다(비용만 더 든다).
@@ -56,9 +59,33 @@ CRITERION_TOKENS = 2_000  # 리프마다 바뀌는 부분(기준 + 채점 지시
 QUOTA_RETRY_SEC = float(os.environ.get("QUOTA_RETRY_SEC", "600"))
 PAUSE_POLL_SEC = 15.0
 
+# 종료 요청(SIGTERM: KEDA가 워커를 줄이거나 배포로 Pod를 바꿀 때). 받으면 새 항목을 가져가지 않고,
+# 지금 채점 중인 항목을 끝내고 ACK한 뒤 종료한다. 그래야 축소할 때 채점이 버려지고 CLAIM_IDLE_SEC 뒤
+# 다시 채점(Claude 사용량 두 배)되지 않는다. Pod의 terminationGracePeriodSeconds는 채점 1건보다 길어야 한다.
+STOP = {"requested": False}
 
-def wait_while_paused(r, consumer: str, state: dict) -> bool:
-    """LLM 호출을 쉬는 중이면 조금 기다리고 True(이번 반복에는 항목을 가져가지 않는다)."""
+
+def _request_stop(signum, _frame) -> None:
+    if not STOP["requested"]:
+        print(f"got signal {signum}; finishing the current item, then exiting", flush=True)
+    STOP["requested"] = True
+
+
+def install_stop_handler() -> None:
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
+
+
+def claim_idle_sec(r, run: str | None) -> float:
+    """이 run의 항목을 죽은 워커의 것으로 볼 때까지 기다리는 시간(초). 모의 채점은 몇 초면 끝나서 짧게 둔다."""
+    if run and is_mock_run(r, run):
+        return min(MOCK_CLAIM_IDLE_SEC, CLAIM_IDLE_SEC)
+    return CLAIM_IDLE_SEC
+
+
+def wait_while_paused(r, consumer: str, state: dict, sleep: bool = True) -> bool:
+    """LLM 호출을 쉬는 중이면 조금 기다리고 True(이번 반복에는 실제 채점 항목을 가져가지 않는다).
+    sleep=False면 기다리지 않고 바로 알려 준다(그동안 모의 채점 항목은 처리할 수 있다)."""
     until = llm_paused_until(r)
     if until is None:
         if state.pop("paused", None):
@@ -68,8 +95,15 @@ def wait_while_paused(r, consumer: str, state: dict) -> bool:
         print(f"[{consumer}] Claude usage limit: not taking items until {time.strftime('%Y-%m-%d %H:%M', time.localtime(until))}",
               flush=True)
         state["paused"] = True
-    time.sleep(max(1.0, min(PAUSE_POLL_SEC, until - time.time())))
+    if sleep:
+        _sleep_unless_stopping(max(1.0, min(PAUSE_POLL_SEC, until - time.time())))
     return True
+
+
+def _sleep_unless_stopping(sec: float) -> None:
+    end = time.time() + sec
+    while not STOP["requested"] and time.time() < end:
+        time.sleep(min(1.0, end - time.time()))
 
 
 def wait_for_run(r, run: str, poll_sec: float = 5.0) -> None:
@@ -187,7 +221,9 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
     run_cache = cache if cache is not None else collections.OrderedDict()
     ctx = _load_run_ctx(r, run, run_cache)
     if ctx is None:
-        ack_and_trim()
+        # 논문·메타를 아직 못 읽는다(공유 볼륨이 늦게 붙었거나 잠깐 오류). 결과 없이 ACK하면 그 항목은 사라지고
+        # run이 끝나지 않는다. ACK하지 않고 두면 다시 배달되고, MAX_DELIVERIES를 넘으면 오류 결과를 남기고 끝난다.
+        log(f"cannot read paper/meta for {leaf_id[:8]}; leaving it for retry")
         return
 
     # 모의 채점은 LLM을 부르지 않으므로 캐시를 채울 일도, 공용 호출 한도를 쓸 일도 없다(실제 작업이 쓸 한도를 뺏지 않게)
@@ -236,6 +272,11 @@ def process_message(r, stream: str, consumer: str, limiter: RateLimiter,
     finished = time.time()
     if warming:
         warm_done(r, run, category, ok=True, consumer=consumer)
+    if len(outs) < len(batch):  # 묶음 채점이 칸을 덜 돌려줬다: 빠진 칸은 오류로 남긴다(조용히 사라지지 않게)
+        missing = [lf for lf in batch[len(outs):]]
+        for lf in missing:
+            save({"leaf_id": lf["id"], "error": "missing in group output", "worker": consumer}, lf["id"])
+        log(f"group output short by {len(missing)} for {leaf_id[:8]}")
     if r.exists(k(run, "total")) and not r.exists(k(run, "aborted")):
         for lf, out in zip(batch, outs):
             result = {
@@ -280,32 +321,45 @@ def _run_finished(r, run: str) -> bool:
     return r.hlen(k(run, "results")) >= int(total)
 
 
-def _reclaim_one(r, consumer: str, limiter: RateLimiter, cache: collections.OrderedDict) -> bool:
-    """죽은 워커가 CLAIM_IDLE_SEC 넘게 들고 있던 항목을 하나 가져와 채점한다. 채점했으면 True."""
-    runs = r.lrange(ACTIVE_RUNS, 0, -1)
+def _reclaim_one(r, consumer: str, limiter: RateLimiter, cache: collections.OrderedDict,
+                 only_mock: bool = False) -> bool:
+    """죽은 워커가 오래(실제 채점 CLAIM_IDLE_SEC, 모의 채점 MOCK_CLAIM_IDLE_SEC) 들고 있던 항목을 하나 가져와
+    채점한다. 채점했으면 True. only_mock이면 모의 채점 run만 본다(사용 한도로 쉬는 동안)."""
+    runs = list(dict.fromkeys(r.lrange(ACTIVE_RUNS, 0, -1)))
     # 목록 순서대로 찾으면 장애 뒤 쌓인 항목을 앞 작업부터 다 되찾느라 뒤 작업이 멈춘다. 순서를 섞어 고르게 되찾는다.
     random.shuffle(runs)
-    streams = [k(run, "tasks") for run in runs] + [GLOBAL_STREAM]
-    for stream in streams:
+    targets = [(run, k(run, "tasks")) for run in runs if not only_mock or is_mock_run(r, run)]
+    if not only_mock:
+        targets.append((None, GLOBAL_STREAM))
+    for run, stream in targets:
         if not r.exists(stream):  # run 기록이 만료되었거나 지워졌다
             continue
-        try:
-            resp = r.xautoclaim(stream, GROUP, consumer, min_idle_time=int(CLAIM_IDLE_SEC * 1000), count=1)
-        except ResponseError as e:
-            if "NOGROUP" in str(e):  # run 기록이 만료되어 스트림이 없다
-                continue
-            raise
-        for msg_id, fields in resp[1]:
-            if not fields:  # 이미 지워진 메시지
-                r.xack(stream, GROUP, msg_id)
-                continue
-            print(f"[{consumer}] reclaimed {fields.get('run', '?')}/{fields['leaf_id'][:8]}", flush=True)
-            process_message(r, stream, consumer, limiter, msg_id, fields, reclaimed=True, cache=cache)
-            return True
+        min_idle = int(claim_idle_sec(r, run) * 1000)
+        cursor = "0-0"
+        # XAUTOCLAIM은 한 번에 pending 항목을 count*10개까지만 훑는다. 앞쪽에 아직 채점 중인(idle이 짧은) 항목이
+        # 몰려 있으면 뒤의 죽은 항목을 못 찾으므로, 돌려준 다음 커서로 이어서 찾는다(한 번에 최대 RECLAIM_SCAN_PAGES쪽).
+        for _ in range(RECLAIM_SCAN_PAGES):
+            try:
+                resp = r.xautoclaim(stream, GROUP, consumer, min_idle_time=min_idle, start_id=cursor, count=1)
+            except ResponseError as e:
+                if "NOGROUP" in str(e):  # run 기록이 만료되어 스트림이 없다
+                    break
+                raise
+            for msg_id, fields in resp[1]:
+                if not fields:  # 이미 지워진 메시지
+                    r.xack(stream, GROUP, msg_id)
+                    continue
+                print(f"[{consumer}] reclaimed {fields.get('run', '?')}/{fields['leaf_id'][:8]}", flush=True)
+                process_message(r, stream, consumer, limiter, msg_id, fields, reclaimed=True, cache=cache)
+                return True
+            cursor = resp[0]
+            if cursor in ("0-0", b"0-0"):
+                break
     return False
 
 
-def _read_one(r, consumer: str, limiter: RateLimiter, cache: collections.OrderedDict) -> bool:
+def _read_one(r, consumer: str, limiter: RateLimiter, cache: collections.OrderedDict,
+              only_mock: bool = False) -> bool:
     """채점 중인 run을 돌아가며 새 항목 하나를 가져와 채점한다. 채점했으면 True.
 
     LMOVE로 목록 맨 앞 run을 맨 뒤로 옮기면서 가져오므로, 여러 워커가 같이 돌아도 run마다 차례가 돌아간다.
@@ -317,6 +371,8 @@ def _read_one(r, consumer: str, limiter: RateLimiter, cache: collections.Ordered
             break
         stream = k(run, "tasks")
         resp = None
+        if only_mock and not is_mock_run(r, run):
+            continue
         if r.exists(stream):  # 없으면 run 기록이 만료되었거나 지워졌다
             try:
                 resp = r.xreadgroup(GROUP, consumer, {stream: ">"}, count=1)
@@ -338,7 +394,12 @@ def multi_step(r, consumer: str, limiter: RateLimiter, cache: collections.Ordere
     if not state.get("group_ready"):
         _ensure_group(r, GLOBAL_STREAM)
         state["group_ready"] = True
-    if wait_while_paused(r, consumer, state):
+    if wait_while_paused(r, consumer, state, sleep=False):
+        # 사용 한도로 쉬는 중: 실제 채점은 멈추고, LLM을 부르지 않는 모의 채점(부하 시험 등)만 계속한다
+        if _reclaim_one(r, consumer, limiter, cache, only_mock=True) or \
+                _read_one(r, consumer, limiter, cache, only_mock=True):
+            return True
+        _sleep_unless_stopping(PAUSE_POLL_SEC)
         return False
     now = time.time()
     if now - state.get("last_reclaim", 0.0) >= RECLAIM_EVERY_SEC:
@@ -362,7 +423,7 @@ def run_multi_loop(r, consumer: str, limiter: RateLimiter) -> None:
     cache: collections.OrderedDict = collections.OrderedDict()
     state: dict = {}
     print(f"[{consumer}] started (multi-run, round robin over {ACTIVE_RUNS})", flush=True)
-    while True:
+    while not STOP["requested"]:
         try:
             multi_step(r, consumer, limiter, cache, state)
         except ResponseError as e:
@@ -374,6 +435,7 @@ def run_multi_loop(r, consumer: str, limiter: RateLimiter) -> None:
         except Exception as e:
             print(f"[{consumer}] unexpected loop error: {type(e).__name__}: {str(e)[:200]}", flush=True)
             time.sleep(2)
+    print(f"[{consumer}] stopped cleanly", flush=True)
 
 
 def main() -> None:
@@ -388,6 +450,7 @@ def main() -> None:
     run = args.run
     consumer = f"{socket.gethostname()}-{os.getpid()}"
     limiter = RateLimiter(r, RATE_LIMIT_RPM, RATE_LIMIT_TPM)
+    install_stop_handler()
 
     if run in MULTI_RUN_IDS:
         run_multi_loop(r, consumer, limiter)
@@ -402,7 +465,7 @@ def main() -> None:
     total = int(r.get(k(run, "total")))
     idle_logged = False
     pause_state: dict = {}
-    while True:
+    while not STOP["requested"]:
         if wait_while_paused(r, consumer, pause_state):
             continue
         if r.exists(k(run, "aborted")):
@@ -418,7 +481,8 @@ def main() -> None:
         idle_logged = False
         try:
             # 1) 죽은 워커가 들고 있던 메시지 먼저
-            _, claimed, _ = r.xautoclaim(stream, GROUP, consumer, min_idle_time=int(CLAIM_IDLE_SEC * 1000), count=1)
+            _, claimed, _ = r.xautoclaim(stream, GROUP, consumer, min_idle_time=int(claim_idle_sec(r, run) * 1000),
+                                         count=1)
             if claimed:
                 msg_id, fields = claimed[0]
                 print(f"[{consumer}] reclaimed {fields['leaf_id'][:8]}", flush=True)

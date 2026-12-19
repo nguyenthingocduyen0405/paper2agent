@@ -199,11 +199,15 @@ def assign_workers(run: str, mock: bool) -> None:
                 raise
 
 
+# 자동 확장 화면은 3초마다 부른다. API 서버가 느리면 요청이 쌓이지 않게 짧게 끊는다(초)
+K8S_TIMEOUT = 5
+
+
 def worker_pods() -> list[dict]:
     """judge 워커 Pod 목록(자동 확장 화면용): 이름, 노드, 상태, 준비 여부, 만든 시각."""
     _, core, _ = _api()
     out = []
-    for p in core.list_namespaced_pod(NAMESPACE, label_selector="app=judge-worker").items:
+    for p in core.list_namespaced_pod(NAMESPACE, label_selector="app=judge-worker", _request_timeout=K8S_TIMEOUT).items:
         cs = p.status.container_statuses or []
         waiting = next((c.state.waiting.reason for c in cs if c.state and c.state.waiting), None)
         out.append({"name": p.metadata.name, "node": p.spec.node_name or "", "phase": p.status.phase,
@@ -218,7 +222,7 @@ def kill_worker(name: str = "") -> str:
     Deployment가 새 Pod를 띄우고, 죽은 Pod가 들고 있던 항목은 CLAIM_IDLE_SEC 뒤 다른 워커가 가져간다.
     app=judge-worker 라벨이 붙은 Pod만 지운다. 지운 Pod 이름을 돌려준다."""
     _, core, _ = _api()
-    pods = [p for p in core.list_namespaced_pod(NAMESPACE, label_selector="app=judge-worker").items
+    pods = [p for p in core.list_namespaced_pod(NAMESPACE, label_selector="app=judge-worker", _request_timeout=K8S_TIMEOUT).items
             if p.metadata.deletion_timestamp is None and p.status.phase == "Running"]
     if name:
         pods = [p for p in pods if p.metadata.name == name]
@@ -226,7 +230,7 @@ def kill_worker(name: str = "") -> str:
         raise LookupError("지울 수 있는 judge 워커 Pod가 없습니다")
     import random
     victim = random.choice(pods)
-    core.delete_namespaced_pod(victim.metadata.name, NAMESPACE, grace_period_seconds=0)
+    core.delete_namespaced_pod(victim.metadata.name, NAMESPACE, grace_period_seconds=0, _request_timeout=K8S_TIMEOUT)
     return victim.metadata.name
 
 
@@ -236,7 +240,7 @@ def keda_scaling() -> dict:
     _api()
     try:
         so = client.CustomObjectsApi().get_namespaced_custom_object(
-            "keda.sh", "v1alpha1", NAMESPACE, "scaledobjects", "judge-worker")
+            "keda.sh", "v1alpha1", NAMESPACE, "scaledobjects", "judge-worker", _request_timeout=K8S_TIMEOUT)
     except ApiException as e:
         if e.status in (403, 404):
             return {"enabled": False, "reason": "권한 없음" if e.status == 403 else ""}
@@ -250,7 +254,7 @@ def keda_scaling() -> dict:
            "desired": None, "current": None}
     hpa_name = so.get("status", {}).get("hpaName") or "keda-hpa-judge-worker"
     try:
-        hpa = client.AutoscalingV2Api().read_namespaced_horizontal_pod_autoscaler(hpa_name, NAMESPACE)
+        hpa = client.AutoscalingV2Api().read_namespaced_horizontal_pod_autoscaler(hpa_name, NAMESPACE, _request_timeout=K8S_TIMEOUT)
         out["desired"], out["current"] = hpa.status.desired_replicas, hpa.status.current_replicas
     except ApiException as e:
         if e.status not in (403, 404):

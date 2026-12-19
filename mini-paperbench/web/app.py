@@ -1175,7 +1175,7 @@ def admin_scaling(request: Request, ok: str = "", n: int = 0, pod: str = ""):
     notice = {
         "load": f"가짜 일 {n}개를 넣었습니다. 그래프에서 워커가 늘어나는지 보세요.",
         "stop": f"부하 시험 {n}개를 멈췄습니다. 남은 일은 워커가 채점하지 않고 버립니다." if n else "멈출 부하 시험이 없습니다.",
-        "kill": f"워커 {pod[:63]}을(를) 지웠습니다. 새 Pod가 뜨고, 들고 있던 일은 약 {int(loadtest.CLAIM_IDLE_SEC)}초 뒤 다른 워커가 이어받습니다.",
+        "kill": f"워커 {pod[:63]}을(를) 지웠습니다. 새 Pod가 뜨고, 들고 있던 일은 약 {int(loadtest.RECLAIM_AFTER_SEC)}초 뒤 다른 워커가 이어받습니다.",
     }.get(ok, "")
     return _scaling_page(request, notice=notice)
 

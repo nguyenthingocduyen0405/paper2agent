@@ -17,6 +17,8 @@ MULTI_RUN_IDS = ("multi", "*", "auto")
 # 이 시간(초) 동안 XACK되지 않은 메시지는 죽은 워커의 것으로 보고 다른 워커가 가져간다.
 # 채점 1건의 최대 소요 시간보다 길어야 한다.
 CLAIM_IDLE_SEC = float(os.environ.get("CLAIM_IDLE_SEC", "120"))
+# 모의 채점(부하 시험 등)은 항목 하나가 몇 초면 끝나므로, 죽은 워커의 항목을 훨씬 빨리 되찾아도 된다.
+MOCK_CLAIM_IDLE_SEC = float(os.environ.get("MOCK_CLAIM_IDLE_SEC", "30"))
 MAX_DELIVERIES = int(os.environ.get("MAX_DELIVERIES", "3"))  # 이 횟수를 넘으면 실패로 기록하고 끝낸다
 
 RATE_LIMIT_RPM = int(os.environ.get("RATE_LIMIT_RPM", "15"))
@@ -26,6 +28,11 @@ RATE_LIMIT_TPM = int(os.environ.get("RATE_LIMIT_TPM", "250000"))
 # 한도에 걸린 워커(judge/worker.py)와, 사용량이 멈춤 기준을 넘은 것을 본 웹(web/usage_limit.py)이 적는다.
 LLM_PAUSE_KEY = "pb:global:llm_pause_until"
 LLM_PAUSE_REASON_KEY = "pb:global:llm_pause_reason"
+
+
+def is_mock_run(r, run: str) -> bool:
+    """모의 채점(LLM을 부르지 않는) run인지. 사용 한도로 쉬는 중에도 채점할 수 있다."""
+    return r.hget(k(run, "meta"), "mock") == "1" or os.environ.get("MOCK_JUDGE") == "1"
 
 
 def llm_paused_until(r) -> float | None:

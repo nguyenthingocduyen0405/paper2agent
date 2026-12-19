@@ -258,14 +258,16 @@ def test_multi_run_enqueue_and_process_message(tmp_path: Path, monkeypatch):
     assert len(r.acked) == 2
     assert r.deleted == []  # per-run streams are cleaned up by the run TTL; only the old shared stream uses XDEL
 
-    # Missing paper.md (deleted job race) returns None cleanly without crashing worker
+    # Missing paper.md (volume not mounted yet, or a transient error) does not crash the worker and is NOT
+    # acked without a result: the item stays pending, is redelivered, and after MAX_DELIVERIES gets an error result
     r.hset(common.k("runMissing", "meta"), mapping={"paper_dir": str(tmp_path / "gone"), "submission_dir": str(sub_a)})
     r.set(common.k("runMissing", "total"), "1")
     worker.process_message(
         r, common.GLOBAL_STREAM, "w1", DummyLimiter(), "8-0",
         {"run": "runMissing", "leaf_id": "lm1", "leaf": json.dumps(leaf_a)}, False, cache=cache,
     )
-    assert (common.GLOBAL_STREAM, "8-0") in r.acked
+    assert (common.GLOBAL_STREAM, "8-0") not in r.acked
+    assert "lm1" not in r.hashes.get(common.k("runMissing", "results"), {})
 
     # Aborted run message is skipped & ACKed without storing a result
     r.set(common.k("runA", "aborted"), "cancelled")
