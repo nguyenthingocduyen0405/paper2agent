@@ -3,12 +3,15 @@
 한 번의 실험:
 1. 모의 채점 항목 n개를 부하 시험 run(loadtest-*)으로 넣는다(LLM을 부르지 않는다, web/loadtest.py).
 2. 정해 둔 시각마다 judge 워커 Pod 하나를 갑자기 지운다(grace 0, web/k8s.py kill_worker).
+   가장 최근에 항목을 가져간 워커를 고른다. 막 시작한 일을 들고 있어야 "다른 워커가 이어받는" 경로를 실제로 시험한다
+   (이미 거의 끝낸 워커를 고르면, 지우는 요청과 컨테이너가 실제로 멈추는 사이 1초 안팎에 스스로 끝내 버린다).
 3. 2초마다 워커 수와 남은 일을 기록한다.
 4. 모든 항목이 끝나면(또는 시간이 다 되면) 리포트를 만든다.
 
 리포트가 답하는 질문:
 - 유실: 워커가 죽어도 모든 항목의 결과가 남았는가(유실 0건이 목표).
-- 복구 시간: 죽은 워커가 들고 있던 항목이 다른 워커에서 끝나기까지 몇 초 걸렸는가.
+- 인계 시간: 죽은 워커가 들고 있던 항목을 다른 워커가 이어받아 끝내기까지 몇 초 걸렸는가.
+  죽은 워커가 멈추기 직전에 스스로 끝낸 항목은 인계가 아니므로 따로(self_finished) 센다.
 - 중복 채점: 같은 항목을 두 번 이상 채점한 횟수(LLM이었다면 그만큼 비용이 더 든다).
 - 처리량: 10초마다 끝난 항목 수, 워커 수와 같은 시간축으로.
 
@@ -105,7 +108,20 @@ def _remaining(r, run: str) -> int | None:
     return None if total is None else max(0, int(total) - r.hlen(k(run, "results")))
 
 
-def tick(r, kill_fn: Callable[[], str], workers_fn: Callable[[], dict], now: float | None = None) -> dict | None:
+def _busy_pod(r, run: str) -> str:
+    """가장 최근에 항목을 가져갔고 아직 그 항목을 끝내지 않은 워커의 Pod 이름. 없으면 빈 문자열(아무 워커나)."""
+    done = set(r.hkeys(k(run, "results")))
+    for raw in reversed(r.lrange(k(run, "events"), -200, -1)):
+        try:
+            ev = json.loads(raw)
+        except ValueError:
+            continue
+        if ev.get("event") == "start" and ev.get("leaf_id") not in done and ev.get("worker"):
+            return _pod_of(ev["worker"])
+    return ""
+
+
+def tick(r, kill_fn: Callable[[str], str], workers_fn: Callable[[], dict], now: float | None = None) -> dict | None:
     """실험을 한 걸음 진행한다: 기록, 예정된 워커 종료, 끝났으면 리포트. 진행 중인 실험이 없으면 None."""
     if not r.set(LOCK, "1", nx=True, ex=5):   # 다른 웹 Pod가 이번 tick을 하고 있다
         return None
@@ -126,7 +142,13 @@ def tick(r, kill_fn: Callable[[], str], workers_fn: Callable[[], dict], now: flo
         done_kills = len(exp["kills"])
         if done_kills < len(exp["plan"]) and elapsed >= exp["plan"][done_kills]:
             try:
-                pod = kill_fn()
+                target = _busy_pod(r, exp["run"])
+                try:
+                    pod = kill_fn(target)
+                except LookupError:
+                    if not target:
+                        raise
+                    pod = kill_fn("")        # 그 Pod가 이미 없으면 아무 워커나
                 exp["kills"].append({"t": now, "pod": pod})
                 loadtest.add_event(r, "kill", f"장애 {done_kills + 1}: 워커 강제 종료")
             except Exception as e:
@@ -207,12 +229,16 @@ def report(r, exp: dict) -> dict:
                 res = results.get(lid)
                 if not held or (res and _pod_of(res.get("worker")) == pod and res.get("finished_at", 0) <= kt):
                     continue
-                orphans.append({"leaf_id": lid, "by": _pod_of(res.get("worker")) if res else None,
-                                "recovery_sec": round(res["finished_at"] - kt, 1) if res and res.get("finished_at") else None})
-        recov = [o["recovery_sec"] for o in orphans if o["recovery_sec"] is not None]
+                by = _pod_of(res.get("worker")) if res else None
+                sec = round(res["finished_at"] - kt, 1) if res and res.get("finished_at") else None
+                orphans.append({"leaf_id": lid, "by": by, "self_finished": by == pod,
+                                "recovery_sec": sec if by != pod else None, "finished_sec": sec})
+        done = [o for o in orphans if o["finished_sec"] is not None]
+        handed = [o["recovery_sec"] for o in done if not o["self_finished"]]
         kills.append({"at_sec": round(kt - t0, 1), "pod": pod, "error": kill.get("error"),
-                      "orphans": len(orphans), "recovered": len(recov),
-                      "recovery_max_sec": max(recov) if recov else None,
+                      "orphans": len(orphans), "recovered": len(done),
+                      "handed_over": len(handed), "self_finished": len(done) - len(handed),
+                      "recovery_max_sec": max(handed) if handed else None,
                       "items": orphans[:20]})
 
     finished_at = sorted(res["finished_at"] - t0 for res in ok.values() if res.get("finished_at"))
@@ -232,6 +258,8 @@ def report(r, exp: dict) -> dict:
             "duplicates": duplicates, "retries": int(r.get(k(run, "retries")) or 0),
             "kills": len([kl for kl in kills if kl["pod"]]),
             "orphans": sum(kl["orphans"] for kl in kills), "unrecovered": unrecovered,
+            "handed_over": sum(kl["handed_over"] for kl in kills),
+            "self_finished": sum(kl["self_finished"] for kl in kills),
             "recovery_max_sec": max(all_recov) if all_recov else None,
             "makespan_sec": makespan,
             "throughput_per_min": round(len(ok) / makespan * 60, 1) if makespan else None,

@@ -49,13 +49,13 @@ def test_killed_worker_loses_nothing_and_the_report_measures_recovery(r, monkeyp
     workers = lambda: {"ready": 3, "want": 3}
 
     t0 = exp["started_at"]
-    chaos.tick(r, lambda: "judge-worker-aaa", workers, now=t0 + 0.5)    # 아직 죽일 시각이 아니다
+    chaos.tick(r, lambda _t="": "judge-worker-aaa", workers, now=t0 + 0.5)    # 아직 죽일 시각이 아니다
     assert chaos.current(r)["kills"] == []
-    chaos.tick(r, lambda: "judge-worker-aaa", workers, now=time.time() + 1.5)
+    chaos.tick(r, lambda _t="": "judge-worker-aaa", workers, now=time.time() + 1.5)
     assert [kl["pod"] for kl in chaos.current(r)["kills"]] == ["judge-worker-aaa"]
 
     _drain(r, "judge-worker-bbb-9")                                  # 살아 있는 워커가 나머지와 주인 잃은 일을 끝낸다
-    out = chaos.tick(r, lambda: "x", workers)
+    out = chaos.tick(r, lambda _t="": "x", workers)
     assert out["status"] == "finished" and chaos.current(r) is None
 
     s = out["report"]["summary"]
@@ -63,8 +63,10 @@ def test_killed_worker_loses_nothing_and_the_report_measures_recovery(r, monkeyp
     assert s["kills"] == 1 and s["orphans"] == 1 and s["unrecovered"] == 0
     assert s["duplicates"] == 1           # 죽은 워커가 하던 항목 하나만 다시 채점했다
     assert s["passed"] is True and s["recovery_max_sec"] is not None
+    assert s["handed_over"] == 1 and s["self_finished"] == 0
     kill = out["report"]["kills"][0]
     assert kill["items"][0]["leaf_id"] == held and kill["items"][0]["by"] == "judge-worker-bbb"
+    assert kill["items"][0]["self_finished"] is False
     assert sum(out["report"]["completions"]) == 12
     assert [e["kind"] for e in loadtest.events(r)] == ["load", "chaos", "kill", "chaos"]
     assert chaos.recent(r)[0]["summary"]["passed"] is True
@@ -74,7 +76,7 @@ def test_unfinished_items_are_reported_as_lost_after_timeout(r, monkeypatch):
     monkeypatch.setattr(chaos, "MAX_SEC", 5)
     exp = chaos.start(r, 4, kills=0, first_sec=1, every_sec=1, by="boss")
     _hold_one(r, exp["run"], "judge-worker-aaa-7")   # 아무도 되찾지 않는다
-    out = chaos.tick(r, lambda: "x", lambda: {"ready": 1, "want": 1}, now=exp["started_at"] + 10)
+    out = chaos.tick(r, lambda _t="": "x", lambda: {"ready": 1, "want": 1}, now=exp["started_at"] + 10)
     s = out["report"]["summary"]
     assert out["status"] == "timeout" and s["lost"] == 4 and s["passed"] is False
     assert r.exists(common.k(exp["run"], "aborted"))   # 남은 가짜 일은 버린다
@@ -95,7 +97,7 @@ def test_only_one_experiment_at_a_time_and_limits(r):
 def test_a_failed_kill_is_recorded_and_the_experiment_goes_on(r):
     exp = chaos.start(r, 2, kills=1, first_sec=1, every_sec=1, by="boss")
 
-    def no_pod():
+    def no_pod(_t=""):
         raise LookupError("지울 수 있는 judge 워커 Pod가 없습니다")
 
     out = chaos.tick(r, no_pod, lambda: {"ready": 0, "want": 0}, now=exp["started_at"] + 2)
@@ -143,3 +145,40 @@ def test_chaos_pages_are_admin_only(temp_db, monkeypatch, r):
         client.post("/admin/chaos/stop", headers=origin, follow_redirects=False)
         assert chaos.current(r) is None
         assert client.get("/api/chaos/nope").status_code == 404
+
+
+def test_the_kill_targets_the_worker_that_just_took_an_item(r):
+    exp = chaos.start(r, 6, kills=1, first_sec=1, every_sec=1, by="boss")
+    _hold_one(r, exp["run"], "judge-worker-old-1")
+    _hold_one(r, exp["run"], "judge-worker-new-2")    # 가장 최근에 가져갔다
+    asked = []
+    out = chaos.tick(r, lambda t="": asked.append(t) or (t or "judge-worker-any"), lambda: {"ready": 2, "want": 2},
+                     now=exp["started_at"] + 2)
+    assert asked == ["judge-worker-new"] and out["kills"][0]["pod"] == "judge-worker-new"
+
+
+def test_the_kill_falls_back_to_any_worker_if_the_busy_pod_is_gone(r):
+    exp = chaos.start(r, 3, kills=1, first_sec=1, every_sec=1, by="boss")
+    _hold_one(r, exp["run"], "judge-worker-gone-1")
+
+    def kill(t=""):
+        if t:
+            raise LookupError("없음")
+        return "judge-worker-any"
+
+    out = chaos.tick(r, kill, lambda: {"ready": 1, "want": 1}, now=exp["started_at"] + 2)
+    assert out["kills"][0]["pod"] == "judge-worker-any"
+
+
+def test_an_item_the_dying_pod_finished_itself_is_not_counted_as_a_handover(r):
+    exp = chaos.start(r, 1, kills=1, first_sec=1, every_sec=1, by="boss")
+    leaf = _hold_one(r, exp["run"], "judge-worker-aaa-7")
+    chaos.tick(r, lambda t="": "judge-worker-aaa", lambda: {"ready": 1, "want": 1}, now=time.time() + 1.5)
+    kt = chaos.load(r, exp["id"])["kills"][0]["t"]
+    # 지우는 요청 뒤 컨테이너가 멈추기 전에 그 워커가 결과를 남겼다
+    r.hset(common.k(exp["run"], "results"), leaf, json.dumps({"worker": "judge-worker-aaa-7", "finished_at": kt + 0.4}))
+    s = chaos.report(r, chaos.load(r, exp["id"]) | {"status": "finished"})
+    kill = s["kills"][0]
+    assert kill["orphans"] == 1 and kill["recovered"] == 1 and kill["handed_over"] == 0 and kill["self_finished"] == 1
+    assert kill["recovery_max_sec"] is None and s["summary"]["recovery_max_sec"] is None
+    assert s["summary"]["unrecovered"] == 0 and s["summary"]["lost"] == 0

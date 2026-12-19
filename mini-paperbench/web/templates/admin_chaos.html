@@ -32,8 +32,8 @@
       <div class="cardhead"><h2>리포트 <code>{{ exp.id }}</code></h2><span id="ch-status" class="badge wait">-</span></div>
       <div id="ch-verdict" class="alert small" hidden></div>
       <div class="stats four">
-        <div class="stat"><div class="muted small">유실된 작업</div><div class="num" id="ch-lost">-</div><div class="small muted">결과 없이 사라진 작업</div></div>
-        <div class="stat"><div class="muted small">가장 긴 복구 시간</div><div class="num" id="ch-recov">-</div><div class="small muted" id="ch-recov-sub">장애 워커의 작업이 다시 완료될 때까지</div></div>
+        <div class="stat"><div class="muted small">유실된 작업</div><div class="num" id="ch-lost">-</div><div class="small muted" id="ch-lost-sub">결과 없이 사라진 작업</div></div>
+        <div class="stat"><div class="muted small">가장 긴 인계 시간</div><div class="num" id="ch-recov">-</div><div class="small muted" id="ch-recov-sub">다른 워커가 이어받아 끝낼 때까지</div></div>
         <div class="stat"><div class="muted small">중복 채점</div><div class="num" id="ch-dup">-</div><div class="small muted">실제 LLM 채점이라면 추가 비용이 드는 횟수</div></div>
         <div class="stat"><div class="muted small">처리량</div><div class="num" id="ch-tput">-</div><div class="small muted" id="ch-tput-sub">-</div></div>
       </div>
@@ -42,10 +42,10 @@
       <div class="ch-chart" id="ch-chart"></div>
       <div class="cardhead" style="margin-top:12px"><h2>장애별 복구 결과</h2></div>
       <table class="list">
-        <thead><tr><th>시점</th><th>종료된 Pod</th><th>처리 중이던 작업</th><th>재처리 완료</th><th>최장 복구 시간</th></tr></thead>
+        <thead><tr><th>시점</th><th>종료된 Pod</th><th>처리 중이던 작업</th><th>다른 워커가 이어받음</th><th>인계 시간</th></tr></thead>
         <tbody id="ch-kills"><tr><td colspan="5" class="small muted">읽는 중…</td></tr></tbody>
       </table>
-      <p class="small muted">복구 시간은 워커가 종료된 시점부터, 그 워커가 처리 중이던 작업을 다른 워커가 완료한 시점까지입니다. 모의 채점은 30초 동안 완료 신호(ACK)가 없으면 다른 워커가 이어받습니다(<code>MOCK_CLAIM_IDLE_SEC</code>).</p>
+      <p class="small muted">인계 시간은 워커가 종료된 시점부터, 그 워커가 처리 중이던 작업을 다른 워커가 이어받아 완료한 시점까지입니다. 모의 채점은 30초 동안 완료 신호(ACK)가 없으면 다른 워커가 이어받으므로 30초 남짓이 정상입니다(<code>MOCK_CLAIM_IDLE_SEC</code>). 테스트는 막 작업을 가져간 워커를 골라 종료합니다. 그래도 종료 요청과 실제 종료 사이에 스스로 끝낸 작업은 "종료 직전 완료"로 따로 표시합니다.</p>
     </div>
     {% endif %}
   </div>
@@ -71,7 +71,7 @@
       <div class="cardhead"><h2>확인하는 항목</h2></div>
       <ol class="small">
         <li><b>유실 0건</b>: 워커에 장애가 나도 Redis Streams의 pending 목록에 남은 작업을 다른 워커가 XAUTOCLAIM으로 이어받습니다.</li>
-        <li><b>복구 시간</b>: 장애로 중단된 작업이 다시 완료되기까지 걸린 시간입니다.</li>
+        <li><b>인계 시간</b>: 장애로 중단된 작업을 다른 워커가 이어받아 완료하기까지 걸린 시간입니다.</li>
         <li><b>중복 채점</b>: 장애 시점에 처리 중이던 작업만 다시 채점되어야 합니다. 그보다 많으면 문제입니다.</li>
         <li><b>처리량</b>: 장애 직후 잠깐 줄었다가, 새 Pod가 뜨면 원래대로 돌아와야 합니다.</li>
       </ol>
@@ -167,18 +167,19 @@
       v.hidden = false;
       v.className = "alert small " + (s.passed ? "info" : "bad");
       v.textContent = s.passed
-        ? `워커 장애 ${s.kills}번에도 작업 ${s.total}개가 모두 완료되었습니다. 장애로 중단된 작업 ${s.orphans}개는 최대 ${sec(s.recovery_max_sec)} 안에 다른 워커가 처리했습니다.`
+        ? `워커 장애 ${s.kills}번에도 작업 ${s.total}개가 모두 완료되었습니다. 장애로 중단된 작업 ${s.orphans}개 중 ${s.handed_over ?? s.orphans}개는 최대 ${sec(s.recovery_max_sec)} 안에 다른 워커가 이어받아 처리했습니다` + (s.self_finished ? ` (${s.self_finished}개는 종료 직전에 그 워커가 끝냈습니다).` : ".")
         : `확인이 필요합니다: 유실 ${s.lost ?? "-"}개, 오류 ${s.errors}개, 복구되지 않은 작업 ${s.unrecovered}개.`;
     } else v.hidden = true;
-    $("ch-lost").textContent = s.lost == null ? (running ? `대기 ${(s.total || 0) - (s.done || 0)}` : "-") : s.lost;
+    $("ch-lost").textContent = s.lost == null ? (running ? "집계 중" : "-") : s.lost;
+    $("ch-lost-sub").textContent = s.lost == null && running ? `끝나면 확정 · 남은 작업 ${(s.total || 0) - (s.done || 0)}개` : "결과 없이 사라진 작업";
     $("ch-recov").textContent = sec(s.recovery_max_sec);
-    $("ch-recov-sub").textContent = s.orphans != null ? `중단된 작업 ${s.orphans}개 · 미완료 ${s.unrecovered}개` : "-";
+    $("ch-recov-sub").textContent = s.orphans != null ? `중단 ${s.orphans}개 · 인계 ${s.handed_over ?? "-"}개 · 종료 직전 완료 ${s.self_finished ?? 0}개 · 미완료 ${s.unrecovered}개` : "-";
     $("ch-dup").textContent = s.duplicates ?? "-";
     $("ch-tput").textContent = s.throughput_per_min == null ? "-" : s.throughput_per_min + "/분";
     $("ch-tput-sub").textContent = s.makespan_sec != null ? `${s.done}개를 ${sec(s.makespan_sec)} 동안 처리 · 워커 최대 ${s.peak_workers ?? "-"}개` : "-";
     $("ch-kills").innerHTML = (rep.kills || []).length ? rep.kills.map((k) =>
       `<tr><td>${k.at_sec}초</td><td class="small">${k.pod ? `<code>${esc(k.pod)}</code>` : `<span class="muted">종료 실패: ${esc(k.error)}</span>`}</td>` +
-      `<td>${k.orphans}개</td><td>${k.recovered}개</td><td>${sec(k.recovery_max_sec)}</td></tr>`).join("")
+      `<td>${k.orphans}개</td><td>${k.handed_over ?? k.recovered}개${k.self_finished ? ` <span class="muted small">(종료 직전 완료 ${k.self_finished})</span>` : ""}</td><td>${sec(k.recovery_max_sec)}</td></tr>`).join("")
       : `<tr><td colspan="5" class="small muted">${running ? "아직 장애를 내지 않았습니다" : "장애 없이 진행한 테스트입니다"}</td></tr>`;
     chart(rep);
     return running;
