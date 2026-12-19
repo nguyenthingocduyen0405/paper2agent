@@ -45,6 +45,7 @@
       <a href="/admin/users"{% if p.startswith('/admin/users') %} class="on"{% endif %}>사용자</a>
       <a href="/admin/servers"{% if p.startswith('/admin/servers') %} class="on"{% endif %}>서버·Pod</a>
       <a href="/admin/scaling"{% if p.startswith('/admin/scaling') %} class="on"{% endif %}>자동 확장</a>
+      <a href="/admin/chaos"{% if p.startswith('/admin/chaos') %} class="on"{% endif %}>장애 실험</a>
       <a href="/admin/storage"{% if p.startswith('/admin/storage') %} class="on"{% endif %}>저장소</a>
     </nav>
     {% endif %}

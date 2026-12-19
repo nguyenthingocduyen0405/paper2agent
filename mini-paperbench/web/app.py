@@ -31,7 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from sqlalchemy.exc import DBAPIError, OperationalError, TimeoutError as SQLAlchemyTimeoutError
 
-from web import admin, auth, blob, db, gpu, k8s, loadtest, orchestrator, preflight, records, runtime_profiles, shares, stats, store, usage_limit, views
+from web import admin, auth, blob, chaos, db, gpu, k8s, loadtest, orchestrator, preflight, records, runtime_profiles, shares, stats, store, usage_limit, views
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 log = logging.getLogger("web")
@@ -171,11 +171,28 @@ async def _orchestrate() -> None:
         await asyncio.sleep(TICK_SEC)
 
 
+CHAOS_TICK_SEC = 2.0
+
+
+async def _chaos_loop() -> None:
+    """자동 장애 실험(web/chaos.py)을 2초마다 한 걸음씩 진행한다. 실험이 없으면 Redis 키 하나만 읽는다."""
+    while True:
+        try:
+            r = _cache_redis()
+            if r is not None and r.get(chaos.CURRENT):
+                await asyncio.to_thread(chaos.tick, r, k8s.kill_worker, k8s.worker_replicas)
+        except Exception:
+            log.exception("chaos tick failed")
+        await asyncio.sleep(CHAOS_TICK_SEC)
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_app: FastAPI):
     task = asyncio.create_task(_orchestrate())
+    chaos_task = asyncio.create_task(_chaos_loop())
     yield
     task.cancel()
+    chaos_task.cancel()
 
 
 app = FastAPI(title="PaperAgent", lifespan=lifespan)
@@ -1246,6 +1263,59 @@ def admin_scaling_kill(request: Request):
         loadtest.add_event(r, "kill", "워커 종료")
     log.info("admin %s killed worker pod %s (failure demo)", me["username"], name)
     return RedirectResponse(f"/admin/scaling?ok=kill&pod={quote(name)}", status_code=303)
+
+
+@app.get("/admin/chaos", response_class=HTMLResponse)
+def admin_chaos(request: Request, exp: str = "", error: str = ""):
+    """자동 장애 실험: 부하를 넣고 정해진 시각에 워커를 죽인 뒤, 유실·복구 시간·중복 채점을 리포트로 보여 준다."""
+    _require_admin(request)
+    r = _cache_redis()
+    if r is None:
+        return _render(request, "admin_chaos.html", {"at": time.time(), "error": "REDIS_URL이 없습니다", "exps": [],
+                                                     "exp": None, "running": None}, 503)
+    running = chaos.current(r)
+    shown = chaos.load(r, exp) if exp else running
+    return _render(request, "admin_chaos.html", {
+        "at": time.time(), "error": error[:300], "exps": chaos.recent(r), "exp": shown, "running": running,
+        "max_items": loadtest.MAX_ITEMS, "max_kills": chaos.MAX_KILLS})
+
+
+@app.get("/api/chaos/{exp_id}")
+def chaos_api(request: Request, exp_id: str) -> dict:
+    """실험 하나의 기록과 리포트. 진행 중이면 지금까지의 값으로 리포트를 새로 계산한다."""
+    _require_admin(request)
+    r = _cache_redis()
+    if r is None:
+        raise HTTPException(503, "REDIS_URL이 없습니다")
+    exp = chaos.load(r, exp_id)
+    if exp is None:
+        raise HTTPException(404, "그런 실험이 없습니다")
+    if exp["status"] == "running":
+        exp["report"] = chaos.report(r, exp)
+    return exp
+
+
+@app.post("/admin/chaos/start")
+def admin_chaos_start(request: Request, n: int = Form(300), kills: int = Form(2),
+                      first_sec: float = Form(20), every_sec: float = Form(25)):
+    me = _require_admin(request)
+    r = _cache_redis()
+    if r is None:
+        return RedirectResponse("/admin/chaos?error=" + quote("REDIS_URL이 없습니다"), status_code=303)
+    try:
+        exp = chaos.start(r, n, kills, first_sec, every_sec, me["username"])
+    except ValueError as e:
+        return RedirectResponse("/admin/chaos?error=" + quote(str(e)), status_code=303)
+    log.info("admin %s started chaos experiment %s (%d items, %d kills)", me["username"], exp["id"], n, kills)
+    return RedirectResponse(f"/admin/chaos?exp={exp['id']}", status_code=303)
+
+
+@app.post("/admin/chaos/stop")
+def admin_chaos_stop(request: Request):
+    me = _require_admin(request)
+    r = _cache_redis()
+    exp = chaos.stop(r, me["username"]) if r is not None else None
+    return RedirectResponse(f"/admin/chaos?exp={exp['id']}" if exp else "/admin/chaos", status_code=303)
 
 
 @app.get("/admin/servers", response_class=HTMLResponse)

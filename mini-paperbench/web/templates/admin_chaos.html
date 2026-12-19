@@ -1,0 +1,200 @@
+{% extends "base.html" %}
+{% import "_admin.html" as m with context %}
+{% block title %}장애 실험 - PaperAgent{% endblock %}
+{% block content %}
+{{ m.head("장애 실험", "모의 채점 일을 넣고, 정해 둔 시각에 judge 워커를 갑자기 죽입니다. 끝나면 유실·복구 시간·중복 채점을 리포트로 보여 줍니다.", at) }}
+
+{% if error %}<div class="alert bad small">{{ error }}</div>{% endif %}
+
+<div class="cols">
+  <div class="col-main">
+    <div class="card">
+      <div class="cardhead"><h2>새 실험</h2><span class="small muted">모의 채점이라 Claude 한도와 비용을 쓰지 않습니다</span></div>
+      {% if running %}
+      <div class="alert info small">실험 <code>{{ running.id }}</code> 진행 중입니다. 끝나거나 멈춘 뒤 새로 시작할 수 있습니다.</div>
+      <form method="post" action="/admin/chaos/stop" data-confirm="진행 중인 실험을 멈출까요? 남은 가짜 일은 버립니다.">
+        <button class="btn btn-sm" type="submit">실험 멈추기</button>
+      </form>
+      {% else %}
+      <form method="post" action="/admin/chaos/start" class="ch-form" data-confirm="실험을 시작할까요? 정해 둔 시각에 judge 워커 Pod를 지웁니다. 실제 채점이 돌고 있으면 그 항목은 늦어질 수 있습니다.">
+        <label>일 개수 <input type="number" name="n" value="300" min="1" max="{{ max_items }}" required></label>
+        <label>워커 죽이기 횟수 <input type="number" name="kills" value="2" min="0" max="{{ max_kills }}" required></label>
+        <label>첫 종료(초 뒤) <input type="number" name="first_sec" value="20" min="1" max="600" required></label>
+        <label>종료 간격(초) <input type="number" name="every_sec" value="25" min="1" max="600" required></label>
+        <button class="btn btn-primary btn-sm" type="submit">실험 시작</button>
+      </form>
+      <p class="small muted">처음엔 워커가 늘어나는 중에 죽이고(20초), 그다음엔 가장 바쁠 때 죽이는(45초) 설정입니다. 300개면 약 2~3분 걸립니다.</p>
+      {% endif %}
+    </div>
+
+    {% if exp %}
+    <div class="card" id="ch-report" data-exp="{{ exp.id }}" data-status="{{ exp.status }}">
+      <div class="cardhead"><h2>리포트 <code>{{ exp.id }}</code></h2><span id="ch-status" class="badge wait">-</span></div>
+      <div id="ch-verdict" class="alert small" hidden></div>
+      <div class="stats four">
+        <div class="stat"><div class="muted small">유실된 일</div><div class="num" id="ch-lost">-</div><div class="small muted">결과 없이 사라진 항목</div></div>
+        <div class="stat"><div class="muted small">가장 긴 복구 시간</div><div class="num" id="ch-recov">-</div><div class="small muted" id="ch-recov-sub">죽은 워커의 일이 다시 끝날 때까지</div></div>
+        <div class="stat"><div class="muted small">중복 채점</div><div class="num" id="ch-dup">-</div><div class="small muted">LLM이었다면 그만큼 비용이 더 듭니다</div></div>
+        <div class="stat"><div class="muted small">처리량</div><div class="num" id="ch-tput">-</div><div class="small muted" id="ch-tput-sub">-</div></div>
+      </div>
+      <div class="cardhead" style="margin-top:12px"><h2>10초마다 끝난 일과 워커 수</h2>
+        <span class="small ch-legend"><span class="ch-key ch-key-bar"></span>끝난 일 <span class="ch-key ch-key-line"></span>준비된 워커 <span class="ch-key ch-key-kill"></span>워커 종료</span></div>
+      <div class="ch-chart" id="ch-chart"></div>
+      <div class="cardhead" style="margin-top:12px"><h2>워커 종료와 복구</h2></div>
+      <table class="list">
+        <thead><tr><th>시각</th><th>지운 Pod</th><th>들고 있던 일</th><th>다시 끝남</th><th>가장 긴 복구</th></tr></thead>
+        <tbody id="ch-kills"><tr><td colspan="5" class="small muted">읽는 중…</td></tr></tbody>
+      </table>
+      <p class="small muted">복구 시간 = 워커를 지운 시각부터, 그 워커가 들고 있던 항목을 다른 워커가 끝낸 시각까지. 모의 채점은 30초 동안 ACK가 없으면 다른 워커가 가져갑니다(<code>MOCK_CLAIM_IDLE_SEC</code>).</p>
+    </div>
+    {% endif %}
+  </div>
+  <div class="col-side">
+    <div class="card flush">
+      <div class="cardhead pad"><h2>지난 실험</h2></div>
+      <table class="list">
+        <thead><tr><th>실험</th><th>결과</th></tr></thead>
+        <tbody>
+        {% for e in exps %}
+          <tr><td class="small"><a href="/admin/chaos?exp={{ e.id }}"><code>{{ e.id }}</code></a><div class="muted">{{ e.n }}개 · {{ fmt_time(e.started_at) }}</div></td>
+            <td>{% if e.status == 'running' %}<span class="badge wait">진행 중</span>
+              {% elif e.summary and e.summary.passed %}<span class="badge ok">통과</span>
+              {% elif e.status == 'stopped' %}<span class="badge">멈춤</span>
+              {% else %}<span class="badge bad">문제</span>{% endif %}</td></tr>
+        {% else %}
+          <tr><td colspan="2" class="small muted">아직 없습니다</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="card">
+      <div class="cardhead"><h2>무엇을 확인하나</h2></div>
+      <ol class="small">
+        <li><b>유실 0건</b>: 워커가 죽어도 Redis Streams의 pending 목록에 남은 항목을 다른 워커가 XAUTOCLAIM으로 가져갑니다.</li>
+        <li><b>복구 시간</b>: 주인 잃은 일이 다시 끝나기까지 걸린 시간입니다.</li>
+        <li><b>중복 채점</b>: 죽기 직전 채점하던 항목만 한 번 더 채점해야 합니다. 그보다 많으면 문제입니다.</li>
+        <li><b>처리량</b>: 워커가 죽는 순간 잠깐 떨어지고, 새 Pod가 뜨면 돌아와야 합니다.</li>
+      </ol>
+    </div>
+  </div>
+</div>
+
+<style>
+  .ch-form { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; gap: 10px; align-items: end; }
+  .ch-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+  .ch-form input { width: 100%; }
+  @media (max-width: 800px) { .ch-form { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+  .ch-chart { position: relative; height: 220px; }
+  .ch-chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
+  .ch-chart .grid line { stroke: var(--line); }
+  .ch-chart text { fill: var(--muted); font-size: 11px; }
+  .ch-chart .kill line { stroke: var(--bad, #c0392b); stroke-width: 1.5; stroke-dasharray: 4 3; }
+  .ch-chart .kill text { fill: var(--bad, #c0392b); }
+  .ch-legend { color: var(--text); display: inline-flex; gap: 6px; align-items: center; }
+  .ch-key { display: inline-block; width: 14px; margin-left: 8px; }
+  .ch-key-bar { height: 10px; background: var(--accent); opacity: .35; }
+  .ch-key-line { height: 0; border-top: 2px solid var(--accent); }
+  .ch-key-kill { height: 0; border-top: 2px dashed var(--bad, #c0392b); }
+</style>
+
+<script>
+(function () {
+  const box = document.getElementById("ch-report");
+  if (!box) return;
+  const id = box.dataset.exp, NS = "http://www.w3.org/2000/svg";
+  const $ = (x) => document.getElementById(x);
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+  const sec = (v) => v == null ? "-" : v < 60 ? v.toFixed(1) + "초" : (v / 60).toFixed(1) + "분";
+  function el(tag, attrs, parent) {
+    const e = document.createElementNS(NS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  function niceMax(v) {
+    const raw = Math.max(1, Math.ceil(v / 4));
+    const p = Math.pow(10, Math.floor(Math.log10(raw)));
+    for (const m of [1, 2, 5, 10]) if (m * p >= raw) return m * p * 4;
+    return 40 * p;
+  }
+
+  function chart(rep) {
+    const c = $("ch-chart");
+    const W = c.clientWidth || 600, H = c.clientHeight || 220, L = 36, R = 36, T = 16, B = 22;
+    const pw = W - L - R, ph = H - T - B;
+    c.innerHTML = "";
+    const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "끝난 일과 워커 수"}, c);
+    const bs = rep.bucket_sec, comp = rep.completions || [], ws = rep.workers || [];
+    const span = Math.max(comp.length * bs, ws.length ? ws[ws.length - 1].sec : 0, 60);
+    const x = (s) => L + s / span * pw;
+    const cmax = niceMax(Math.max(1, ...comp));
+    const wmax = niceMax(Math.max(1, ...ws.map((w) => w.ready || 0)));
+    const yc = (v) => T + ph - v / cmax * ph, yw = (v) => T + ph - v / wmax * ph;
+    const g = el("g", {class: "grid"}, svg);
+    for (let i = 0; i <= 4; i++) {
+      el("line", {x1: L, x2: W - R, y1: yc(cmax * i / 4), y2: yc(cmax * i / 4)}, g);
+      el("text", {x: L - 6, y: yc(cmax * i / 4) + 4, "text-anchor": "end"}, svg).textContent = cmax * i / 4;
+      el("text", {x: W - R + 6, y: yw(wmax * i / 4) + 4}, svg).textContent = wmax * i / 4;
+    }
+    for (let i = 0; i <= 4; i++) {
+      const s = span * i / 4;
+      el("text", {x: x(s), y: H - 4, "text-anchor": i === 0 ? "start" : i === 4 ? "end" : "middle"}, svg).textContent = Math.round(s) + "초";
+    }
+    comp.forEach((v, i) => {
+      if (!v) return;
+      el("rect", {x: x(i * bs) + 1, y: yc(v), width: Math.max(1, x(bs) - x(0) - 2), height: yc(0) - yc(v),
+                  fill: "var(--accent)", "fill-opacity": 0.35}, svg).appendChild(el("title", {})).textContent = `${i * bs}~${(i + 1) * bs}초: ${v}개`;
+    });
+    let d = "";
+    for (const w of ws) if (w.ready != null) d += (d ? `H${x(w.sec)}V${yw(w.ready)}` : `M${x(w.sec)},${yw(w.ready)}`);
+    if (d) el("path", {d, fill: "none", stroke: "var(--accent)", "stroke-width": 2}, svg);
+    const kg = el("g", {class: "kill"}, svg);
+    (rep.kills || []).forEach((k, i) => {
+      el("line", {x1: x(k.at_sec), x2: x(k.at_sec), y1: T, y2: T + ph}, kg);
+      el("text", {x: x(k.at_sec) + 4, y: T + 10 + (i % 2) * 12}, kg).textContent = `종료 ${i + 1}`;
+    });
+  }
+
+  let last = null;
+  function show(exp) {
+    last = exp;
+    const rep = exp.report || {}, s = rep.summary || {};
+    const running = exp.status === "running";
+    $("ch-status").className = "badge " + (running ? "wait" : s.passed ? "ok" : exp.status === "stopped" ? "" : "bad");
+    $("ch-status").textContent = running ? "진행 중" : s.passed ? "통과" : exp.status === "stopped" ? "멈춤" : exp.status === "timeout" ? "시간 초과" : "문제 있음";
+    const v = $("ch-verdict");
+    if (!running && exp.status !== "stopped") {
+      v.hidden = false;
+      v.className = "alert small " + (s.passed ? "info" : "bad");
+      v.textContent = s.passed
+        ? `워커 ${s.kills}개를 죽였지만 ${s.total}개 모두 결과가 남았습니다. 주인 잃은 일 ${s.orphans}개는 가장 길게 ${sec(s.recovery_max_sec)} 만에 다시 끝났습니다.`
+        : `확인이 필요합니다: 유실 ${s.lost ?? "-"}개, 오류 ${s.errors}개, 복구 안 된 일 ${s.unrecovered}개.`;
+    } else v.hidden = true;
+    $("ch-lost").textContent = s.lost == null ? (running ? `남은 ${(s.total || 0) - (s.done || 0)}` : "-") : s.lost;
+    $("ch-recov").textContent = sec(s.recovery_max_sec);
+    $("ch-recov-sub").textContent = s.orphans != null ? `주인 잃은 일 ${s.orphans}개 · 아직 안 끝남 ${s.unrecovered}개` : "-";
+    $("ch-dup").textContent = s.duplicates ?? "-";
+    $("ch-tput").textContent = s.throughput_per_min == null ? "-" : s.throughput_per_min + "/분";
+    $("ch-tput-sub").textContent = s.makespan_sec != null ? `${s.done}개를 ${sec(s.makespan_sec)}에 · 워커 최대 ${s.peak_workers ?? "-"}개` : "-";
+    $("ch-kills").innerHTML = (rep.kills || []).length ? rep.kills.map((k) =>
+      `<tr><td>${k.at_sec}초</td><td class="small">${k.pod ? `<code>${esc(k.pod)}</code>` : `<span class="muted">실패: ${esc(k.error)}</span>`}</td>` +
+      `<td>${k.orphans}개</td><td>${k.recovered}개</td><td>${sec(k.recovery_max_sec)}</td></tr>`).join("")
+      : `<tr><td colspan="5" class="small muted">${running ? "아직 워커를 죽이지 않았습니다" : "워커를 죽이지 않은 실험입니다"}</td></tr>`;
+    chart(rep);
+    return running;
+  }
+
+  async function loop() {
+    let again = true;
+    try {
+      const res = await fetch(`/api/chaos/${encodeURIComponent(id)}`, {credentials: "same-origin", headers: {"Accept": "application/json"}});
+      if (res.ok) again = show(await res.json());
+    } catch (e) { /* 다음 차례에 다시 읽는다 */ }
+    if (again) setTimeout(loop, 3000);
+    else if (box.dataset.status === "running") location.reload();   // 끝나면 지난 실험 목록과 버튼도 새로 그린다
+  }
+  window.addEventListener("resize", () => { if (last) chart(last.report || {}); });
+  loop();
+})();
+</script>
+{% endblock %}
