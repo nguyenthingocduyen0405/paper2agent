@@ -10,7 +10,7 @@
 
 리포트가 답하는 질문:
 - 유실: 워커가 죽어도 모든 항목의 결과가 남았는가(유실 0건이 목표).
-- 인계 시간: 죽은 워커가 들고 있던 항목을 다른 워커가 이어받아 끝내기까지 몇 초 걸렸는가.
+- 인계 시간: 종료를 요청한 시점부터, 그 워커가 들고 있던 항목을 다른 워커가 이어받아 끝내기까지 몇 초 걸렸는가.
   죽은 워커가 멈추기 직전에 스스로 끝낸 항목은 인계가 아니므로 따로(self_finished) 센다.
 - 중복 채점: 같은 항목을 두 번 이상 채점한 횟수(LLM이었다면 그만큼 비용이 더 든다).
 - 처리량: 10초마다 끝난 항목 수, 워커 수와 같은 시간축으로.
@@ -227,17 +227,18 @@ def report(r, exp: dict) -> dict:
             for lid, evs in starts.items():
                 held = [e for e in evs if _pod_of(e.get("worker")) == pod and e["t"] <= kt]
                 res = results.get(lid)
-                if not held or (res and _pod_of(res.get("worker")) == pod and res.get("finished_at", 0) <= kt):
+                if not held or (res and res.get("finished_at", 0) <= kt):   # 종료 요청 전에 이미 끝난 항목(누가 끝냈든)
                     continue
-                by = _pod_of(res.get("worker")) if res else None
+                by = (_pod_of(res.get("worker")) or None) if res else None
                 sec = round(res["finished_at"] - kt, 1) if res and res.get("finished_at") else None
-                orphans.append({"leaf_id": lid, "by": by, "self_finished": by == pod,
-                                "recovery_sec": sec if by != pod else None, "finished_sec": sec})
+                handover = sec is not None and by is not None and by != pod
+                orphans.append({"leaf_id": lid, "by": by, "self_finished": sec is not None and by == pod,
+                                "recovery_sec": sec if handover else None, "finished_sec": sec})
         done = [o for o in orphans if o["finished_sec"] is not None]
-        handed = [o["recovery_sec"] for o in done if not o["self_finished"]]
+        handed = [o["recovery_sec"] for o in done if o["recovery_sec"] is not None]   # 끝낸 워커를 모르면 인계로 세지 않는다
         kills.append({"at_sec": round(kt - t0, 1), "pod": pod, "error": kill.get("error"),
                       "orphans": len(orphans), "recovered": len(done),
-                      "handed_over": len(handed), "self_finished": len(done) - len(handed),
+                      "handed_over": len(handed), "self_finished": sum(o["self_finished"] for o in done),
                       "recovery_max_sec": max(handed) if handed else None,
                       "items": orphans[:20]})
 

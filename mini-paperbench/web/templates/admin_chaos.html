@@ -45,7 +45,7 @@
         <thead><tr><th>시점</th><th>종료된 Pod</th><th>처리 중이던 작업</th><th>다른 워커가 이어받음</th><th>인계 시간</th></tr></thead>
         <tbody id="ch-kills"><tr><td colspan="5" class="small muted">읽는 중…</td></tr></tbody>
       </table>
-      <p class="small muted">인계 시간은 워커가 종료된 시점부터, 그 워커가 처리 중이던 작업을 다른 워커가 이어받아 완료한 시점까지입니다. 모의 채점은 30초 동안 완료 신호(ACK)가 없으면 다른 워커가 이어받으므로 30초 남짓이 정상입니다(<code>MOCK_CLAIM_IDLE_SEC</code>). 테스트는 막 작업을 가져간 워커를 골라 종료합니다. 그래도 종료 요청과 실제 종료 사이에 스스로 끝낸 작업은 "종료 직전 완료"로 따로 표시합니다.</p>
+      <p class="small muted">인계 시간은 워커 종료를 요청한 시점부터, 그 워커가 처리 중이던 작업을 다른 워커가 이어받아 완료한 시점까지입니다. 모의 채점은 30초 동안 완료 신호(ACK)가 없으면 다른 워커가 이어받으므로 30초 남짓이 정상입니다(<code>MOCK_CLAIM_IDLE_SEC</code>). 테스트는 막 작업을 가져간 워커를 골라 종료합니다. 그래도 종료 요청과 실제 종료 사이에 스스로 끝낸 작업은 "종료 직전 완료"로 따로 표시합니다.</p>
     </div>
     {% endif %}
   </div>
@@ -167,19 +167,22 @@
       v.hidden = false;
       v.className = "alert small " + (s.passed ? "info" : "bad");
       v.textContent = s.passed
-        ? `워커 장애 ${s.kills}번에도 작업 ${s.total}개가 모두 완료되었습니다. 장애로 중단된 작업 ${s.orphans}개 중 ${s.handed_over ?? s.orphans}개는 최대 ${sec(s.recovery_max_sec)} 안에 다른 워커가 이어받아 처리했습니다` + (s.self_finished ? ` (${s.self_finished}개는 종료 직전에 그 워커가 끝냈습니다).` : ".")
+        ? `워커 장애 ${s.kills}번에도 작업 ${s.total}개가 모두 완료되었습니다. ` + (s.handed_over == null
+          ? "이전 형식의 리포트라 다른 워커가 이어받은 작업과 종료 직전에 그 워커가 끝낸 작업을 구분하지 못합니다."
+          : (s.handed_over ? `종료 요청 때 처리 중이던 작업 ${s.orphans}개 중 ${s.handed_over}개는 다른 워커가 이어받아 최대 ${sec(s.recovery_max_sec)} 안에 끝냈습니다` : `종료 요청 때 처리 중이던 작업 ${s.orphans}개를 다른 워커가 이어받은 경우는 없었습니다`)
+            + (s.self_finished ? ` · ${s.self_finished}개는 종료 직전에 그 워커가 끝냈습니다.` : "."))
         : `확인이 필요합니다: 유실 ${s.lost ?? "-"}개, 오류 ${s.errors}개, 복구되지 않은 작업 ${s.unrecovered}개.`;
     } else v.hidden = true;
     $("ch-lost").textContent = s.lost == null ? (running ? "집계 중" : "-") : s.lost;
     $("ch-lost-sub").textContent = s.lost == null && running ? `끝나면 확정 · 남은 작업 ${(s.total || 0) - (s.done || 0)}개` : "결과 없이 사라진 작업";
-    $("ch-recov").textContent = sec(s.recovery_max_sec);
-    $("ch-recov-sub").textContent = s.orphans != null ? `중단 ${s.orphans}개 · 인계 ${s.handed_over ?? "-"}개 · 종료 직전 완료 ${s.self_finished ?? 0}개 · 미완료 ${s.unrecovered}개` : "-";
+    $("ch-recov").textContent = s.handed_over == null && s.orphans != null ? "구분 안 됨" : sec(s.recovery_max_sec);
+    $("ch-recov-sub").textContent = s.orphans != null ? (s.handed_over == null ? `중단 ${s.orphans}개 · 이전 형식(인계 구분 안 됨)` : `중단 ${s.orphans}개 · 인계 ${s.handed_over}개 · 종료 직전 완료 ${s.self_finished ?? 0}개 · 미완료 ${s.unrecovered}개`) : "-";
     $("ch-dup").textContent = s.duplicates ?? "-";
     $("ch-tput").textContent = s.throughput_per_min == null ? "-" : s.throughput_per_min + "/분";
     $("ch-tput-sub").textContent = s.makespan_sec != null ? `${s.done}개를 ${sec(s.makespan_sec)} 동안 처리 · 워커 최대 ${s.peak_workers ?? "-"}개` : "-";
     $("ch-kills").innerHTML = (rep.kills || []).length ? rep.kills.map((k) =>
       `<tr><td>${k.at_sec}초</td><td class="small">${k.pod ? `<code>${esc(k.pod)}</code>` : `<span class="muted">종료 실패: ${esc(k.error)}</span>`}</td>` +
-      `<td>${k.orphans}개</td><td>${k.handed_over ?? k.recovered}개${k.self_finished ? ` <span class="muted small">(종료 직전 완료 ${k.self_finished})</span>` : ""}</td><td>${sec(k.recovery_max_sec)}</td></tr>`).join("")
+      `<td>${k.orphans}개</td><td>${k.handed_over == null ? `<span class="muted small">구분 안 됨(이전 형식)</span>` : `${k.handed_over}개` + (k.self_finished ? ` <span class="muted small">(종료 직전 완료 ${k.self_finished})</span>` : "")}</td><td>${k.handed_over == null ? "-" : sec(k.recovery_max_sec)}</td></tr>`).join("")
       : `<tr><td colspan="5" class="small muted">${running ? "아직 장애를 내지 않았습니다" : "장애 없이 진행한 테스트입니다"}</td></tr>`;
     chart(rep);
     return running;
